@@ -44,3 +44,6 @@ __pycache__/
 # Toolchain archives
 _work/android-ndk-*.zip
 *.rodata
+_work/bisect.bin
+_work/t*.c
+
