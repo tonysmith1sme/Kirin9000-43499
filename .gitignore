@@ -1,0 +1,42 @@
+# Large vendor / derived material — never tracked
+NOP-AN00-AN00P-AN01P_HarmonyOS3_0_0_opensource_tar/
+NOP-AN00-AN00P-AN01P_HarmonyOS3_0_0_opensource_tar.gz
+BASE整理/
+PRELOAD整理/
+update_full_base.zip
+
+# External clones (own history). Our deltas are captured in _work/patches/
+ghostlock-app/
+CyberMeowfia/
+
+# Toolchain
+_work/android-ndk-r27c/
+
+# Build products
+**/build/
+*.o
+*.a
+*.elf
+*.dylib
+*.so
+ghostlock
+ghostlock_poc
+preload.so
+_work/dev/ghostlock_poc
+_work/dev/logsink.so
+
+# Generated analysis dumps (regenerable from the Image)
+_work/out/
+_work/gen/generated/
+
+# Scratch / run logs
+*.log
+*.log.txt
+canary.log
+work/ghostlock-profile/pb_*.bin
+work/ghostlock-profile/profile[A-C].bin
+work/ghostlock-profile/pslow.bin
+
+# Python
+__pycache__/
+*.pyc
