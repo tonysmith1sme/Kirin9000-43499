@@ -40,3 +40,7 @@ work/ghostlock-profile/pslow.bin
 # Python
 __pycache__/
 *.pyc
+
+# Toolchain archives
+_work/android-ndk-*.zip
+*.rodata
