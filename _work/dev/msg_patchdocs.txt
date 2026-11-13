@@ -1,0 +1,8 @@
+tools: document patchers for the 43499 notes and the 98260 handoff
+
+The notes are large enough that they are edited by script; these keep every
+insertion reproducible: the anon-pressure section, the sink constraint tables,
+the per-round device results (12.1-13.13) and the value re-ranking rows.
+
+Also adds grep_ctx.py / slice.py, the source-slicing helpers used to read the
+vendor kernel tree.
