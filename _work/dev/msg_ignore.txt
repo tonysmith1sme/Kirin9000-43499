@@ -1,0 +1,6 @@
+chore: ignore the probe build outputs and the pulled PoC binary
+
+The nested .gitignore used repository-relative paths, so none of the patterns
+matched; they are relative to _work/dev/ instead. The probe binaries are rebuild
+outputs of work/timer-98260/src and ghostlock_poc_dev is the binary pulled back
+from the device (rebuilt from _work/dev/piwrite.c).

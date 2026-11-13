@@ -1,15 +1,19 @@
-# Build outputs of the _work/dev probe harnesses (regenerated from work/timer-98260/src)
-_work/dev/churn
-_work/dev/leaktest
-_work/dev/m256probe
-_work/dev/media
-_work/dev/ptmxland
-_work/dev/reclaim
-_work/dev/reclaim2
-_work/dev/reclaim3
-_work/dev/skbprobe
-_work/dev/slabdiff
-_work/dev/slabdrv
-_work/dev/sleeptest
-_work/dev/tailtest
-_work/dev/xaorder
+# Build outputs of the _work/dev probe harnesses (regenerated from work/timer-98260/src).
+# Patterns here are relative to _work/dev/.
+churn
+leaktest
+m256probe
+media
+ptmxland
+reclaim
+reclaim2
+reclaim3
+skbprobe
+slabdiff
+slabdrv
+sleeptest
+tailtest
+xaorder
+
+# Pulled from the device for analysis (rebuilt from _work/dev/piwrite.c)
+ghostlock_poc_dev
