@@ -1,0 +1,16 @@
+tools: route patchers for the clean erase shape, sweep and two-pass stamping
+
+Each script is the exact edit applied to select_stack_route.cpp while the shape
+was derived:
+
+* patch_clean2/3, patch_clean_poison, patch_zeroval, patch_poison_lock,
+  patch_lockzero - the panic-free erase shape (pc=1, rb_right=R, rb_left=0), the
+  poison and zero-window landing values and the lock-window selectors;
+* patch_twopass, patch_head_twopass, patch_head_clean - the two-pass stamping,
+  first on the patched file and then re-applied on top of HEAD after the reset
+  that fixed the trigger;
+* patch_sweep, patch_sweep2, patch_sweep3 - the per-attempt candidate sweep,
+  its environment-based counter and the wrap-around for single candidates.
+
+The _work/dev probe binaries are build outputs (work/timer-98260/src) and stay
+ignored; the two shell helpers (cal_hdr.sh, xa.sh, probe_media.sh) are kept.
