@@ -195,13 +195,35 @@ SLUB 把丢弃的 order-1 slab 还给 buddy 的 **order-1 空闲链表**，而
 实测每轮可稳定累积 10000+ 个 7.5 MiB 级的 8K 对象。
 
 **仍未命中**：说明那个 slab 在擦除发生时并没有作为空闲页出现在 buddy 的
-order-1 链表上。剩下两个候选原因：
+order-1 链表上。剩下三个候选原因（按可能性）：
 
-1. 受害者 slab 里混进了别人的 timer（设备上约 1800 个系统 timer 在 churn）。
+1. **`cpu_partial` 冻结**：本 cache `kmem_cache_has_cpu_partial()` 为真，
+   size class 280 对应 `s->cpu_partial = 13` 个对象。一个 slab 若在
+   **活跃态**下变空（正是 victim 所在的那块：我们先 free prefill、再让
+   victim 的 call_rcu 落地），`deactivate_slab()` 会把它挂到 CPU5 的
+   `c->partial`（frozen），而不是走 `__slab_free` 的
+   `!new.inuse && nr_partial >= min_partial → discard_slab` 分支。
+   冻结 slab 要等 `put_cpu_partial()` 的对象数超过 13 才 `unfreeze_partials`，
+   而那时它已经变回 node partial —— 只被"下一次 free"评估一次。
+2. 受害者 slab 里混进了别人的 timer（设备上约 1800 个系统 timer 在 churn）。
    已用"prefill 紧跟 arm"把窗口压到微秒级（见 §1.5），但不能完全排除。
-2. slab 变空时 `nr_partial < min_partial(5)`，于是被挂到 partial 链表而不是丢弃，
-   之后再也没有 free 落到它上面。已试过 `--refill`（先填满再释放）去激活，
-   未见效，但 refill 本身的释放也是 `call_rcu` 延迟的，时序没对齐。
+3. slab 变空时 `nr_partial < min_partial(5)`，于是被挂到 partial 链表而不是丢弃。
+   已试过 `--refill`（先填满再释放）去激活，未见效，但 refill 本身的释放也是
+   `call_rcu` 延迟的，时序没对齐。
+
+### 2.1.1 针对 (1) 的具体打法（下一步先做这个）
+
+不要在**活跃** slab 上让 victim 变空，而要先把那块 slab **推离活跃态**再让它变空：
+
+1. prefill 到"当前活跃 slab 只剩 1 个空位"（用 slabinfo 的 slab 计数做反馈：
+   每新增一个 slab 就说明活跃 slab 换了，回退 28 个即可近似对齐）；
+2. victim 落到那个 slab → 该 slab 变为 **满**（inuse == 29）→ 下一次分配
+   （随便一个新 timer）触发 `deactivate_slab()`，满 slab 进 full list，活跃态转走；
+3. 这时再 free 该 slab 的 29 个对象（28 个我们的 + victim 的 RCU）→
+   inuse 一路降到 0，走的是 `__slab_free` 的 discard 分支 ✓；
+4. 全程注意：**我们的 free 也是 `call_rcu` 延迟的**，所以"等 RCU 落地"要用
+   可观测的判据（slabinfo 的 slabs 数下降）而不是固定 sleep。
+
 
 ### 2.2 已做到（可复用的部分）
 
