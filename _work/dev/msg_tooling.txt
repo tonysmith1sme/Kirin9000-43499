@@ -1,0 +1,14 @@
+tools: hash-verified device runs, candidate sweep and statistics
+
+Measurement infrastructure, all of it born from concrete traps:
+
+* push_verify.py / run_*.py push the binary, compare sha256 and run in the same
+  adb session - a push that raced a panic leaves a same-size, different-content
+  file, which silently turned a no-op into an "experiment result";
+* stats*.py / baseline.py / verify_seq.py run arms with a clean adb reboot after
+  every death: consecutive panics leave the handset degraded (the untouched
+  2026-10-31 binary panics there too) and a cold reboot restores it;
+* cleanboot.py / cleanup.py / old_stats.py drive that protocol and keep the
+  2026-10-31 binary as the environment control;
+* backup_select_stack_route.cpp is the pre-reset route implementation that broke
+  the trigger; anchors.md is the classified anchor list.
