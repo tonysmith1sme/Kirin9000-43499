@@ -181,7 +181,6 @@ k_itimer 由 `do_exit`（`group_dead` 为真）里的 `exit_itimers` 经 `call_r
 oracle 也不变。⇒ 页回收没成功，不是"相位错了"。
 
 ### 2.1 为什么 anon 页永远拿不到这个块（已修正的方向）
-
 SLUB 把丢弃的 order-1 slab 还给 buddy 的 **order-1 空闲链表**，而
 `__rmqueue()` 从请求阶开始**向上**找：只要有 order-0 空闲页，4 KiB 的匿名页缺页
 就永远不会去切 order-1 块。本机常驻 ~280 MB order-0 空闲，所以 anon spray
@@ -225,7 +224,48 @@ order-1 链表上。剩下三个候选原因（按可能性）：
    可观测的判据（slabinfo 的 slabs 数下降）而不是固定 sleep。
 
 
-### 2.2 已做到（可复用的部分）
+### 2.1.2 介质普查结果（本机实测，重要修正）
+
+"用一个 order-1 的、内容全由我们控制的 cache 去接这个页"这条路，本机基本被堵死。
+先修正一个我自己的错误假设：**`kmalloc-8k` 的 slab 不是 order-1**。slabinfo 里
+`kmalloc-8k 8192 4 8` = 4 obj × 8192 = 32768 = 8 页 → **order-3**。同理
+`kmalloc-4k`(8×4k)、`kmalloc-2k`(16×2k)、`kmalloc-1k`(32×1k)、`kmalloc-512`
+(32×512, 4 页 = **order-2**) 全都不是 order-1。**`kmalloc-256` 是唯一 order-1 的
+通用 kmalloc（32 × 256 = 8192 = 2 页）**。
+
+设备上 pagesperslab == 2（即 order-1）的 cache 全表（`/proc/slabinfo` 实测）：
+`f2fs_xattr_entry-259:63`(208/39)、`fscrypt_info`(248/33)、`tw_sock_TCPv6`、
+`nf_conntrack`、`ashmem_area_cache`(312/26)、`posix_timers_cache`(280/29)、
+`dquot`(256/32)、`skbuff_head_cache`(320/25)、`file_lock_cache`(232/35)、
+`taskstats`、`filp`(320/25)、`pool_workqueue`、`task_group`、`dma-kmalloc-256`、
+`kmalloc-rcl-256`、**`kmalloc-256`**、`kmem_cache`。
+
+可达性/可控性逐项实测：
+
+| 介质 | 结果 |
+|---|---|
+| af_unix datagram (`kmalloc-8k`) | 5120 个 datagram 排队后 **kmalloc-8k 计数一动不动** ⇒ 根本没进这个 cache；且它是 order-3 |
+| SysV `msgget`（→`kmalloc-256`，经典手法） | **ENOSYS：本内核没编译 CONFIG_SYSVIPC** |
+| `add_key`（→`kmalloc-256`） | EACCES（SELinux） |
+| `setxattr` 32…1000 B | 全部成功、**但相关 slab 计数不动**（f2fs 把值写进 inode/磁盘，不走这些 cache）；8144 B 时 E2BIG |
+| `ashmem_area_cache`（order-1，312B，name 80B 可控） | 可用，但可控窗口只有对象前 80 字节，29 个槽位里只有极少数三个字段同时落进去 |
+| `filp` / `skbuff_head` / `dquot` / `pool_workqueue` … | order-1 但内容由内核控制 |
+
+`work/timer-98260/msg256_safety.py` 给出了"用 `kmalloc-256`（`msg_msg`，数据在
++0x30）"时的槽位安全图：**21/29 槽位安全，8/29 会踩到 `m_list`/`m_ts`/`security`
+等不可控字段 ⇒ 单次 ~28% panic 风险**。也就是说即使换成 kmalloc-256，也需要
+能知道 victim 落在哪个槽位才能稳。
+
+**结论**：回收这条路的瓶颈已经从"介质选错"变成"**没有全窗可控的 order-1 介质**"。
+剩下两条可行路线：
+
+1. **要求一个 slot 泄漏**（知道 victim 的 k 和所在半页）→ 就能用
+   `ashmem_area_cache` 的 80 字节窗口或 `kmalloc-256` 的 21 个安全槽位，
+   甚至用 `--poison` 反推。泄漏手段见 §3。
+2. **强制 order-0 枯竭**，让 4 KiB 缺页去切 order-1 块：本机常驻 ~280 MB order-0
+   空闲，要吃掉大半才行，且可能被 lmkd 杀进程——风险高但不需要任何介质。
+
+
 
 * 触发器确定性命中、exec 未提前失败（`execve returned` 分支从不触发）；
 * `free_prefill()` 之后 `posix_timers_cache` 的 slab 数从 163 掉到 61，

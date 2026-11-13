@@ -61,3 +61,6 @@ _work/dev/perfchain
 _work/dev/bpaddr
 _work/dev/k8probe
 _work/dev/o1probe
+_work/dev/skbcheck
+_work/dev/msgprobe
+_work/dev/xattrprobe
