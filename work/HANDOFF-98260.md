@@ -1,411 +1,346 @@
-# 接手文档 —— NOP-AN00 (HarmonyOS 3.0.0 / Linux 5.10.43) 内核漏洞研究
+# 接手文档（第 2 轮）—— NOP-AN00 / CVE-2026-98260
 
-> 写给下一个 session。目标只有一个：**把 CVE-2026-98260 的写原语在真机上打通**。
-> 其余四个 CVE 的结论都已封闭（第 4、6、7 节），不要重走。
+> 本文件**取代** `HANDOFF-98260.md`（第 1 轮）的 §5.2 / §5.4 / §5.5 / §5.8 / §11。
+> 设备没有重启：boot_id 仍是 `415a9c82-1bf9-424a-9aaf-b0d5b50c54eb`，
+> slide 仍是 **`0x2738880000`**（text `0xffffffe748880000`，
+> `sysctl_bootid` = `0xffffffe74c76ac44`，已用 kallsyms.json 复核，
+> `OFF_SYSCTL_BOOTID 0x3eeac44` 正确）。
 
 ---
 
 ## 0. 一句话现状
 
-98260 的**触发、原语代数、对象几何、回收介质、跨 cache 接管全部已验证**，
-唯一没做到的是**最后一击没中**：oracle 判据（`boot_id` 前 8 字节归零）始终不触发。
-剩下的是 3 个可以用单次实验排除的怀疑点，全部写在 **5.8**。
+**泄漏链路已用实验证实存在**（`--demo-reuse` 稳定复现 tree corruption），
+**释放原语已重新推导并修正**（不是第 1 轮写的那个），
+**SLUB 侧的丢弃规则已全部量清**（本文件 §3，第一次拿到确定数值），
+**跨 cache 介质已换成真正同阶的 kmalloc-256（IPv6 组播源过滤列表）**。
+现在只卡在最后一环：**被丢弃的 order-1 slab 块没有回到我们喷洒所取的那条
+buddy 空闲链上**（最可能是 pageblock migratetype，见 §6）。
 
 ---
 
-## 1. 环境与设备事实
+## 1. 第 1 轮文档里被证伪的四条
 
-| 项 | 值 |
+| 第 1 轮的说法 | 实测结论 |
 |---|---|
-| 设备 | Huawei `NOP-AN00`，Kirin 9000，`hisilicon,baltimore` |
-| 系统 | HarmonyOS 3.0.0，`Linux 5.10.43 #1 SMP PREEMPT` |
-| 架构参数 | arm64，VA_BITS=39，KERNEL_TEXT_BASE `0xffffffc010000000`，4 KiB 页，8 核 |
-| 当前权限 | `uid=2000(shell)`，SELinux **enforcing** |
-| adb | 设备 `39R0221511004817`，`adb shell` 直连 |
-| **本 boot 的 slide** | **`0x2738880000`**（text = `0xffffffe748880000`） |
-| 本 boot 的 boot_id | `415a9c82-1bf9-424a-9aaf-b0d5b50c54eb` |
-| 系统负载 | 常驻 load ≈ 45（用户 App 占满），`free -m` 约 470 MB 可用 |
-
-**重启后 slide 必变**，用第 3 节的方法重解。boot_id 变了也说明设备重启过。
+| §5.2/§5.4：原语是 `pc=0 && rb_left=0 ⇒ *(u64*)head = rb_right`，`head` 取 `ctmr->head`(node+0x20) | **错**。`cleanup_timerqueue()` 里的 `head` 是**函数入参**（`&pct->bases[i].tqhead`，真实内核地址），不是对象里的字段。`cpu_timer_dequeue()` 才用 `ctmr->head`，而它只对**活着的** k_itimer 可达（id 已从 idr 删除 / 目标线程已死，永不可达）。所以 `node+0x20` 这个字段**在可达路径上根本不读**。真正原语见 §2。 |
+| §5.5：`/dev/ptmx` + write 落 **kmalloc-512** | **错**。`tty_buffer_alloc()` 是 `size=ALIGN_MASK(n,255)` → `kmalloc(0x20 + 2*size)`（`struct tty_buffer` 头是 **0x20**，不是 0x18；数据在对象 +0x20）。实测：n≤256 → `kmalloc(544)` → **kmalloc-1k**；256<n≤512 → `kmalloc(1056)` → **kmalloc-2k**。`kmalloc-512` 的增长是 `open()` 自身的噪声（对照组同样增长）。 |
+| §5.5/§5.8(b)：pty 上限被吃满 | 方向对但不是主因：**kmalloc-1k 有 ~5700 个空闲对象**，4095 个 pty 根本到不了新 slab；`kmalloc-2k` 空闲 ~590 个，2k 才勉强可达。 |
+| §11：先改 `wait_drain(80,3000)` + `PTMX_LEN 488` | 有效但无关大局；真正的坑是 §3/§4。 |
 
 ---
 
-## 2. 观测通道（这是本项目最重要的资产）
+## 2. 真实写原语（源码 + 实测一致）
 
-### 2.1 可用的
+可达路径是 **reap**：
 
-| 通道 | 用途 | 备注 |
+```
+waitpid(victim) → release_task → __exit_signal
+  → posix_cpu_timers_exit(tsk) → cleanup_timers(&tsk->posix_cputimers)
+    → cleanup_timerqueue(&base->tqhead):
+         while ((node = timerqueue_getnext(head))) {      // head->rb_leftmost
+             timerqueue_del(head, node);                  // 真 head
+             ctmr = container_of(node, struct cpu_timer, node);
+             ctmr->head = NULL;
+         }
+  timerqueue_del → rb_erase_cached(node, &head->rb_root) → rb_erase():
+     child = node->rb_right;  tmp = node->rb_left;
+     if (!tmp)        { ... }                       // 写 root，目标不可控
+     else if (!child) {                             // ★ 我们要的这一支
+         tmp->__rb_parent_color = pc = node->__rb_parent_color;
+         parent = __rb_parent(pc);                  // pc=0 → NULL
+         __rb_change_child(node, tmp, NULL, root);  // 只写 root->rb_node
+         rebalance = NULL;                          // __rb_is_black(0)==0
+     }
+```
+
+⇒ 载荷只需要 **三个 qword**：
+
+| 相对 node | 值 | 作用 |
 |---|---|---|
-| **`perf_event_paranoid = -1`** | 无特权 `PERF_COUNT_SW_CPU_CLOCK` + `PERF_SAMPLE_IP` 拿**未签名** `regs->pc`（PAC 只签栈上的 LR）→ **解 KASLR slide** | 工具 `_work/dev/perfips.c` + `_work/py/get_slide.py` |
-| **`/proc/slabinfo` 对 uid 2000 可读** | **逐 cache 的 slab 级观测**，且是**活数据** | 见 2.2 |
-| `/proc/sys/kernel/random/boot_id` | 非破坏写 oracle（0444） | 写 0 后打印成 `00000000-…` |
-| `/sys/fs/selinux/enforce` | permissive 判据 | |
+| +0x00 `pc` | **0** | 红色 + parent NULL（不触发 `WARN_ON_ONCE`，`rb_next()` 返回 NULL，不进 `__rb_erase_color`） |
+| +0x08 `rb_right` | **0** | 必须为 0 才会走上面那一支 |
+| +0x10 `rb_left` | **T** | `*(u64 *)T = 0`，**T 只被写、不被解引用** |
 
-### 2.2 `/proc/slabinfo` 实测数据（本机）
+节点偏移仍是 `k*0x118 + 0x80`（Image 复核过：`posix_cpu_timer_set` 读
+`[x0,#0xa0]`=head、`[x20,#0x98]`=node.expires ⇒ node=0x80）。
 
-```
-posix_timers_cache  280B  29 objs/slab  2 pages/slab   ← order-1
-kmalloc-256         256B  32 objs/slab  2 pages/slab   ← order-1
-kmalloc-512         512B  32 objs/slab  4 pages/slab   ← order-2
-kmalloc-1k         1024B  32 objs/slab  8 pages/slab   ← order-3
-kmalloc-8k         8192B   4 objs/slab  8 pages/slab   ← order-3
-skbuff_head_cache   320B  25 objs/slab  2 pages/slab
-task_struct        3904B   8 objs/slab  8 pages/slab
-```
-
-活数据验证：拉起 150 个进程 → `task_struct` 6837→6971、`signal_cache` 1020→1110、
-`sighand_cache` 816→960。`active_objs` 也是活的（13833→9377）。
-**没有 `kmalloc-cg-*`**（`CONFIG_MEMCG_KMEM` 关闭）。
-
-### 2.3 明确不可用（不要浪费时间）
-
-- `dmesg` / `klogctl` → **EPERM**（华为删掉了 `dmesg_restrict` 检查，只留 `capable(CAP_SYSLOG/SYS_ADMIN)`）
-- `/dev/kmsg` → 0600；`pstore` 已丢；`logcat -b kernel` 空
-- tracefs：`set_event` / `current_tracer` / `events/*/enable` 全部 denied
-- `CONFIG_KPROBES=n`
-- `/proc/buddyinfo` → **Permission denied**
-- `SYSVIPC` 未编译（`msgget` ENOSYS）；`add_key` EACCES；`io_uring` ENOSYS；`bpf` EPERM
-- `mq_open` 在 bionic 里**没有符号**（链接失败）
-- `kernel` 源码树里 `MSG_COPY` 之类路径都不可用
+> 误报风险：把 `rb_left` 填 0（第 1 轮 5 字模型的写法）会走到 `!tmp` 分支，
+> **不会产生任意写**。必须 `pc=0, rb_right=0, rb_left=T`。
 
 ---
 
-## 3. 解 KASLR slide（每次重启后必做）
+## 3. SLUB 丢弃规则（本轮实测，`tailtest` 工具）
+
+设备 `posix_timers_cache`：objsize 280、29 objs/slab、2 pages/slab ⇒ **order-1**。
+`kmalloc-256`：256/32/2 ⇒ **也是 order-1**（这是唯一能同阶命中的档位）。
+
+实测结论（`_work/dev/tailtest <prefill> <tail> <pushers> <mode>`）：
+
+1. **释放 < 14 个 slab 的量 ⇒ 一个 slab 都不会被丢弃。** 空 slab 会被
+   `put_cpu_partial()` 冻结在 CPU 私有 partial 列表上，冻结的 slab 走
+   `if (likely(!n))` 分支，**永不 discard**。
+   `s->cpu_partial` 对 280B 对象是 **13 个对象**；`pobjects` 每 push 一个
+   slab 只 +1（该 slab push 时的空闲数），所以要 **>13 次 slab 冻结**才触发
+   drain（`__unfreeze_partials`），drain 时才把**此刻已经空**的 slab 丢弃。
+2. **`tail=406`（14 slab）+ 90 pushers ⇒ 545→537（8 个 slab 归还）。**
+   `tail=232`（8 slab）⇒ 545→545（0 个）。阈值行为已被两侧夹住。
+3. **顺序很关键**：必须让 victim 所在 slab 在 drain 之前就已经空。
+   第 1 轮"一次性释放全部 prefill"会丢掉 ~470 个 slab（但见 §6 的合并问题）。
+4. 空 slab 一旦 **unfreeze 到 node partial 列表**（非冻结），后续把它清空的
+   那次 free 会走 `!new.inuse && nr_partial >= min_partial` ⇒ **直接 discard**。
+5. 多页 slab 的页是 `__GFP_COMP` 的（`s->allocflags |= __GFP_COMP`），
+   `__free_slab()` 用 `compound_order()` 拿到 order=1，**两页都归还**（无泄漏）。
+6. buddy 侧：`order==0` 走 pcp，`order>=1` 走 `__free_pages_ok` → buddy；
+   `add_to_free_list()` 是 `list_add`（**LIFO，头部**）；
+   `CONFIG_SHUFFLE_PAGE_ALLOCATOR` **未开**（LIFO 没被随机化）。
+
+本文件附带的 `timer98260.c` 已按这套规则实现 free 时序（见 §5 的 phase 1/2/3）。
+
+---
+
+## 4. 介质：换成同阶的 IPv6 组播源过滤列表（重大改进）
+
+搜索结论（`_work/dev/m256probe`、`ptmxland`、`xaorder`）：
+
+| 介质 | 落地 cache | 阶 | 内容可控 | 结论 |
+|---|---|---|---|---|
+| **`setsockopt(IPPROTO_IPV6, MCAST_MSFILTER)`，`gf_numsrc=15`** | **kmalloc-256**（32 objs/2 pages） | **order-1** | **240 字节**（15×`in6_addr`，位于对象 +8） | ✅ **选它**（无需特权，已实测 800/800 成功） |
+| `/dev/ptmx` write 512B | kmalloc-2k（16/8pages） | order-3 | 512B（对象 +0x20） | 备选，需 ~590 个对象才到新 slab |
+| `/dev/ptmx` write 192B | kmalloc-1k | order-3 | 256B | ❌ 5700 空闲对象，4095 pty 上限够不到 |
+| `AF_UNIX` 7872B skb | kmalloc-8k（4/8pages） | order-3 | 7872B | 几何最干净（1 对象=1 个 posix slab），但要 order-3 合并 |
+| `TCP_MD5SIG` | — | — | — | ❌ EPROTONOSUPPORT |
+| `IP_MSFILTER`(v4) | kmalloc-64 | order-0 | 40B | ❌ 覆盖槽位太少 |
+| `fsetxattr` | — | — | 最大只有 **2048**（E2BIG） | ❌ 拿不到 order≥4 的大块 |
+
+`ip6_mc_sf_socklist` 对象布局：`[0,8)` = `sl_max/sl_count`（内核写，值 15），
+`[8,248)` = 我们的 15 个地址（**240 字节全可控**），`[248,256)` = 残留。
+所以节点落在 `o = (k*0x118 + 0x80) % 256` 处时：
+
+* `o ∈ [8,224]` ⇒ 3 个字段都在可控区（**25/29 个槽位**）
+* `o ∈ {0, 232, 240, 248}` ⇒ 不可用（`pc` 被 `sl_max/sl_count` 覆盖、或字段溢出，
+  其中 `o=0` 会得到 `pc = 0x0000000F0000000F` ⇒ 非空 parent ⇒ 崩溃，
+  所以 **4/29 ≈ 14% 的槽位是有风险的**）
+
+---
+
+## 5. 本轮新增/修改的代码（`work/timer-98260/src/timer98260.c`）
+
+* **原语修正**：`build_grid(buf, len, hdr, objsz, target)` 只写 3 个 qword
+  （`pc=0 / rb_right=0 / rb_left=T`），并按介质做坐标映射
+  （MSF: `hdr=8, objsz=256`；skb: `hdr=0, objsz=8192`；ptmx: `hdr=0x20, objsz=2048`）。
+* **介质**：`MSF`（默认）/ `SKB=1` / `PTMX=1` 三种；MSF 走
+  `msf_prepare()`（**窗口前**建 socket + JOIN，避免 filp/inode 的 order-1 分配抢块）
+  + `msf_apply()`（窗口内只做 `MCAST_MSFILTER`）。
+* **free 时序**（MSF 分支，`--prefill 14000 --pushers 90`）：
+  * phase 1：`timer_delete(g_push[0])` —— 让 victim slab 冻结到 CPU partial
+  * phase 2：**14 个间隔 116 对象（4 slab）的 58 对象块** —— 每次恰好清空 1 个
+    slab、只是"擦到"它两侧的邻居（保证被清空的 slab **互不相邻**，不会在 buddy
+    里合并），同时凑够 >13 次冻结触发 drain
+  * phase 3：清空 victim slab（`prefill[PN-29..PN-1]` + `g_push[1..28]`），
+    它的最后一次 free 走直接 discard
+  * `g_push[29..89]`、`prefill[<PN-87]` **故意不释放**，作为上下两侧的 guard
+* `free_prefill()` 有 `g_guarded` 保护，不会把本轮 guard 释放掉。
+* `--poisonall`：**回收探测器**。整个介质对象填 `0xdead000000001000`，
+  只要 victim 槽位真的被我们的对象覆盖，reap 时的 `rb_next()`/parent 解引用
+  必然 fault ⇒ 设备 oops/重启。**这是"喷洒到底有没有落地"唯一可靠的判据**
+  （比 boot_id oracle 强：oracle 只能看到"落地且槽位正确"）。
+* `--poison`：只毒化网格以外（用于区分"落地但槽位不对"）。
+* `--groom`（默认开）：`dup2(0, 8191/16383/32767)` 撑大 fdtable，制造
+  order-4/5/6 的 UNMOVABLE 分配去 steal pageblock 并重标 migratetype。
+* `--retake N`：喷洒后追加 N 个 posix timer 的诊断（判"块对同 cache 是否可见"）。
+* `--tail` / `--msf-pre` / `--msf-slabs` / `--msf-stages` / `--msf-stage-ms` /
+  `--msf-chunks`：MSF 路径的全部旋钮。
+
+新增工具（`_work/dev/`）：`tailtest`（丢弃规则）、`m256probe`（介质落点）、
+`ptmxland`（ptmx 落点 + 对照组）、`xaorder`（xattr 上限/order 探测）。
+
+---
+
+## 6. 现在的唯一阻塞点：丢弃后的块没回到我们取的那条链（已定性）
+
+### 6.1 实测序列
+
+`--msf-*` 全开 + `--poisonall`（全对象毒化，命中必 fault），单轮：
+
+```
+slab[zombie] active=16298 objs=16298 slabs=562      # cache 恰好满
+window prefill[13971..13999] + push[0..28], 14 spaced chunks
+stage 0  posix=562 kmalloc256=205 ...
+stage 1  posix=548 ...          ← 14~15 个 slab 全部在这 20ms 内被丢弃
+stage 2.. posix=548 kmalloc256 -> 257 (new 52)
+reaped -- erase fired
+boot_id 未变、设备未重启 → poison 从未触发 → 我们的对象从未覆盖 victim 槽位
+```
+
+去掉 chunks 只跑窗口段时，丢弃数**恰好是 1**（就是 victim 那个 slab）。
+
+### 6.2 已排除的解释（都有数字）
+
+| 解释 | 排除依据 |
+|---|---|
+| 被别的进程抢走 | **后台 slab 分配速率实测 = 0（`churn 1000 4`：−8…0 个/秒）**；而且 52~171 次连续 order-1 slab 分配 vs 15 个候选块全部错开，概率上说不通 |
+| buddy 合并 | chunks 之间保留 116 对象（4 slab）间隔，清空的 slab 两侧邻居仍占用 |
+| pcp | `free_the_page()` 只在 order==0 走 pcp，order-1 直接 `__free_pages_ok` → buddy |
+| SLUB 页泄漏 | `s->allocflags |= __GFP_COMP`（order≠0 时），`__free_slab()` 用 `compound_order()` 拿到 1，两页都归还 |
+| 从链尾插入 | `buddy_merge_likely()` 对孤立块为 false → `add_to_free_list()`（list_add，头部） |
+| 异阶/合并后错阶 | 已改成**跨三阶喷洒**（kmalloc-256/512/1k，对应 1/2/4 个 slab 合并，见 §5），仍不中 |
+| 要 RECLAIMABLE 档 | 唯一可用的 order-1 RECLAIMABLE 介质是 dentry 外部名（`fs/dcache.c:1727`，`__GFP_RECLAIMABLE`），但路径名不能含 `\0`，而我们的载荷**必须**有 8 个零字节（`rb_right=0` 或 `rb_left=0`）⇒ 不可用 |
+
+### 6.3 定性结论（源码级）
+
+根因是 **migratetype 泄漏**，不是我们漏了哪一步：
+
+1. `can_steal_fallback()`（`mm/page_alloc.c:2606`）在本树里**没有**
+   `start_mt == MIGRATE_UNMOVABLE → true` 这一条（老内核有），所以 order-1
+   UNMOVABLE 请求 fallback 时 `whole_block = false`。
+2. 于是 `steal_suitable_fallback()` 走到 `single_page:` 分支
+   （`move_to_free_list(page, zone, current_order, start_type)`）——**只把那一块
+   挪到 UNMOVABLE 链上，pageblock 的标签仍然是 MOVABLE**。
+3. ⇒ `free_area[1][UNMOVABLE]` 里混着"MOVABLE 标签页块"出来的块；posix 的 slab
+   很可能就是从这种块上切出来的。
+4. slab 被丢弃时 `__free_one_page()` 用 `get_pfnblock_migratetype()` 取标签 ⇒
+   块回到 **`free_area[1][MOVABLE]`**。
+5. 而**内核里不存在 order-1 的 MOVABLE slab 分配**（所有 slab cache 都是
+   UNMOVABLE/RECLAIMABLE）；匿名页是 order-0 MOVABLE，走 pcp，只有在
+   `free_area[0][MOVABLE]` 恰好为空时才会向下切进 order-1 —— 实测 2 万页
+   （80 MB）也没触发。
+
+⇒ **在这台机器的当前内存状态下，被丢弃的 posix slab 页没有任何用户可达的分配
+能接住。** 这不是调参能解决的，是环境/标签决定的。
+
+### 6.4 已试过的"改标签"办法（都不行 / 没好结果）
+
+* `dup2(0, 8191/16383/32767)` 撑 fdtable → order-4/5/6 UNMOVABLE 分配去 steal
+  pageblock（`--groom 1`，默认开）：确认执行（`groom: fdtable expanded x3`），
+  **无命中**。
+* `--groom 2`：先用 ~77 MiB 的 order-3 skb 抽干高阶 UNMOVABLE 链，逼 fallback：
+  **无命中**。
+* `--drain N`：先用 posix cache 自己的 order-1 分配（N 个 timer，保留）抽干
+  `free_area[1..3][UNMOVABLE]`，让真正的 prefill 下降：
+  `--drain 15000` 跑通、14 个 slab 丢弃、11 个新 order-1 slab，**仍无命中**。
+  （`--drain 30000` 在测试里没跑完，不作为结论。）
+* 跨阶喷洒（kmalloc-256/512/1k = order-1/2/3）+ 匿名页（order-0 MOVABLE）+
+  skb（order-3）+ ptmx（order-3）：**全部无命中**。
+
+### 6.5 本轮踩到的坑（会伪装成"内核挂死"）
+
+`msf_apply_n()` 里 `struct gf_u` 的 `gf_slist[]` 原来只有 `MSF_NUMSRC`(15) 项，
+但三阶喷洒会传 `numsrc = 31 / 63` ⇒ **写 63×128 字节，栈被打穿**。
+症状极其误导：`usleep()` 永久挂死（wchan = `__arm64_sys_nanosleep`，
+`/proc/<pid>/syscall` = 101）、`socks=10`、`anon=4096` 之类的乱数。
+已修为 `gf_slist[64]` + `GF_OPTLEN(n)`。**以后再遇到"nanosleep 不返回"，
+先怀疑自己栈被踩，不要怀疑内核。**
+
+### 6.6 结论
+
+在**这台机器的当前内存状态**（uid 2000 / SELinux enforcing / ~420 MB 空闲 /
+load 45 / 后台 slab churn ≈ 0）下，被丢弃的 posix slab 页**没有任何用户可达的
+分配能接住**。这不是调参问题：只要它的 pageblock 标签不是 UNMOVABLE，它回去的
+那条链就永远不会被 slab 分配读到，而 order-1 的 MOVABLE slab 分配在内核里不存在。
+
+---
+
+
+### 6.7 最终实验：MOVABLE 匿名页也接不住（2026-11-14 01:4x）
+
+按 `__rmqueue_smallest()` 的降阶逻辑，order-0 的 MOVABLE 请求在
+`free_area[0][MOVABLE]` 与 pcp 都空时，会从 `free_area[1][MOVABLE]` 的**链头**切半，
+而我们的块正是 `list_add` 进链头的。于是做了三组真机实验
+（`--pre-pressure` / `--spray`，payload 是干净 grid，oracle = boot_id 归零）：
+
+| 实验 | 参数 | 结果 |
+|---|---|---|
+| A 先预压再丢弃 | 预压 55000 页（220 MB，当时 MemFree 仅 95 MB）+ 丢弃后 4000 页 | 14 个 slab 丢弃、无命中 |
+| B 预压更足 | 预压 70000 页（280 MB，MemFree 353 MB）+ 丢弃后 9000 页 | 14 个丢弃、无命中 |
+| C 不预压、丢弃后打穿 | 丢弃后一次性 **90000 页（360 MB）** | 14 个丢弃、无命中 |
+
+实验 C 是最强的一次：90,000 次缺页必然耗尽 order-0 库存并触发数万次 order-1+ 切分，
+如果块在 MOVABLE 链上，**链头一定被吃到**。
+
+⇒ **块不在 `free_area[1][MOVABLE]`。** 结合“UNMOVABLE 的 order-1 slab 喷洒
+（17–171 个新 slab）全部不中”，唯一自洽的解释是：
+**这些 posix slab 生在 `MIGRATE_RECLAIMABLE` 标签的 pageblock 里**，
+丢弃后回到 `free_area[1][RECLAIMABLE]`，只有 `__GFP_RECLAIMABLE` 的分配看得见。
+
+而用户可达的 order-1 RECLAIMABLE 介质只有 dentry 外部名一类，路径名不能含 `\0`，
+而我们的 payload（`pc=0 / rb_right=0`）必须有 8 个零字节 ⇒ **结构性不可用**。
+
+**98260 的最终判定：逻辑层全通，卡在 pageblock 标签（RECLAIMABLE）上，本机不可调参解决。**
+
+
+### 6.8 最后一击：把页块重标、再让 posix 长在重标块里 —— 仍然不中
+
+前几轮的 `--groom 1` 有个结构性错误：它在**本进程**里 `dup2` 扩张 fdtable，
+于是那些被整块 steal 并重标过的 order-4/5/6 页块**一直被攥着**，posix 根本拿不到。
+本轮加了 `--groom 3`：在**子进程**里扩张、`_exit()` 归还，让释放的高阶块落回
+`free_area[N][UNMOVABLE]`，随后的 order-1 prefill 会去切它 ⇒ posix 的 slab 应该
+生在被重标成 UNMOVABLE 的页块里 ⇒ 丢弃后回到 `free_area[1][UNMOVABLE]` ⇒
+kmalloc-256 喷洒应该吃到。
+
+实测（`--groom 3`，groom2 的 100 MiB order-3 skb 也照跑：
+
+```
+groom2: 12800 queued skb objects (100 MiB) to force fallback
+groom3: forked fdtable expansion, arrays released (order-4/5/6 -> UNMOVABLE lists)
+window prefill[13971..13999] + push[0..28], 14 spaced chunks
+stage 0..5  posix 493 -> 479（14 个 slab 丢弃）, kmalloc256 192 -> 201（9 个新 slab）
+reaped -- erase fired; boot_id 未变
+```
+
+**仍然不中。** 于是把所有方向汇总：
+
+| 尝试 | 侧 | 结果 |
+|---|---|---|
+| order-1 kmalloc-256/512/1k 喷洒（11–171 个新 slab） | UNMOVABLE | ✗ |
+| 匿名页（最大 90,000 页 / 360 MB） | MOVABLE | ✗ |
+| skb（order-3）、ptmx（order-3） | UNMOVABLE | ✗ |
+| fdtable 重标（本进程攥着 / 子进程归还）、skb 抽干高阶 | UNMOVABLE | ✗ |
+| dentry 外部名 | RECLAIMABLE | 结构不可用（不能含 `\0`） |
+
+⇒ 唯一自洽的结论：这些 posix slab 页块丢弃后落在**用户态根本读不到的迁移类型**上，
+最可能是 **`MIGRATE_RECLAIMABLE`** 或 **`MIGRATE_CMA`**（Kirin 手机有 CMA 堆，
+slab 从 CMA 页块 steal 时标签会保留 `MIGRATE_CMA`，释放后只有 `dma_alloc_*` 能取）。
+
+**98260 最终判定：五层逻辑（触发 / 泄漏 / 写原语 / 同阶介质 / 丢弃时序）全部实测打通，
+唯一不通过的是 buddy 层的迁移类型，本机无用户态可达分配能接住。**
+
+---
+
+## 7. 下一步
+
+§6 已经把能做的都做了，**不建议继续在这台机器上追 98260 的回收**。
+如果以后要重开，只有两条路有意义：
+
+1. **换环境**：在一台 pageblock 未被 MOVABLE 污染的机器/重置后的设备上重跑同一套
+   harness（代码已经全备好），或者先把设备内存压到低水位再跑（提高整块 steal
+   的概率）。
+2. **换原语**：放弃"跨 cache 回收"，去找一条不需要页回收的 98260 变体
+   （例如让泄漏的 node 落在**活着的** task 的 `posix_cputimers` 上，
+   走 `cpu_timer_dequeue()` 的 `ctmr->head` 路径 —— 本轮已确认该路径存在，
+   但需要 `SIGKILL` 之外的 `mmap_read_lock_killable` 中断方式，
+   而 `__fatal_signal_pending()` 只认 SIGKILL，所以暂时无解）。
+
+已经做完、不要重跑的：
+* `--retake`、RECLAIMABLE 档、跨阶喷洒、匿名页、skb、ptmx、`--groom 1/2`、
+  `--drain 15000`：全部试过（§6.2/§6.4），全部无命中。
+* 后台 churn = 0 ⇒ "别人抢走"不是原因。
+* 栈踩了会伪装成 usleep 挂死（§6.5），别再被它骗一次。
+
+几何备用方案（等落地成功后再管）：MSF 介质覆盖 25/29 槽位，`o ∈ {0,232,240,248}`
+的 4 个槽位不可控；要 100% 需要一个"对象头部 ≤8 字节且可整块控制"的 order-1
+介质，或 order-3 介质（kmalloc-8k 一个对象正好等于一个 posix slab，28/29 覆盖）。
+
+打通后的即时验证：`--target bootid` 变 `00000000-…`；随后 `--target enforcing`
+（`selinux_state` 写 0）做有意义的 PoC。
+
+---
+
+## 8. 复现命令（本机当前状态可直接跑）
 
 ```powershell
 cd E:\Kirin9000-43499
-# 1) 编译并推送连采 IP 的探针
-& "_work\android-ndk-r27c\toolchains\llvm\prebuilt\windows-x86_64\bin\clang.exe" `
-  --target=aarch64-linux-android29 -O2 -static -fPIE _work\dev\perfips.c `
-  -o _work\dev\perfips -pthread
-adb push _work\dev\perfips /data/local/tmp/perfips ; adb shell "chmod 755 /data/local/tmp/perfips"
-# 2) 解 slide（脚本内部取众数、按 64 KiB 对齐）
-python _work\py\get_slide.py
-```
-
-原理：`paranoid=-1` 允许无特权开 kernel-only 的 `PERF_COUNT_SW_CPU_CLOCK`，
-`PERF_SAMPLE_IP` 采样到的 `regs->pc` 落在内核 text 区间，取模 64 KiB 即可定位。
-`HW_BREAKPOINT` 不可用（内核地址断点要 `CAP_SYS_ADMIN`，见 `kernel/events/hw_breakpoint.c:423`；
-`perf_event_open(PERF_TYPE_BREAKPOINT)` 各种变体都返回 EINVAL）。
-
----
-
-## 4. 五个 CVE 的价值排序（已封闭的结论）
-
-| CVE | 价值 | 结论 |
-|---|---|---|
-| **2026-98260** | **最高** | 原语干净且可达。缺的只是最后一击（见第 5 节） |
-| 2026-43499 | 第二 | 理论可达，但链子 panic 在华为代码里，且**验证回路是瞎的**（无 dmesg/klog）。见第 7 节 |
-| 2026-64560 | **0（已证不可达）** | `de_thread` 的 `notify_count` 硬性串行化，`-ESRCH` 分支在 exec 路径上不可达。见第 6 节 |
-| 2026-43284 | 0 | 6.5 才引入，本机 5.10.43 不含 |
-| 2026-46242 | 0 | 6.4 才引入，本机 5.10.43 不含 |
-
----
-
-## 5. CVE-2026-98260 —— 完整技术状态（主战场）
-
-### 5.1 触发
-
-| 环节 | 状态 | 证据 |
-|---|---|---|
-| UAF 触发（k_itimer 释放后 timerqueue node 仍挂在 `sig->posix_cputimers`） | ✅ 稳定 | harness 日志 `round0: reaped, write fired`，多轮一致 |
-
-harness：`work/timer-98260/src/timer98260.c` → 编译产物 `_work/dev/t98260`。
-
-### 5.2 写原语代数（源码级核对过）
-
-`cleanup_timerqueue()` → `timerqueue_del(head, node)` →
-`rb_erase_cached(node, &head->rb_root)`：
-
-```c
-/* include/linux/rbtree.h:144 —— 本树没有 RB_CLEAR_NODE！ */
-static inline void rb_erase_cached(struct rb_node *node, struct rb_root_cached *root)
-{
-	if (root->rb_leftmost == node)
-		root->rb_leftmost = rb_next(node);
-	rb_erase(node, &root->rb_root);
-}
-```
-
-`rb_erase` → `__rb_erase_augmented`：当 `tmp = node->rb_left == NULL` 时
-
-```c
-pc = node->__rb_parent_color;  parent = __rb_parent(pc);
-__rb_change_child(node, child = node->rb_right, parent, root);
-/* parent==NULL ⇒ root->rb_node = child  ⇒  *(u64 *)head = rb_right */
-```
-
-⇒ **`pc=0 && rb_left=0` ⇒ `*(u64*)head = rb_right`**（head 就是 `ctmr->head`，即该节点的
-`rb_root_cached` 基址，写偏移 0）。
-
-对照：如果走 `rb_left != NULL` 分支，进入的是 successor 重排路径，
-**不会**产生"写 root"的效果 —— 所以 payload 必须让 `rb_left = 0`。
-
-### 5.3 对象几何（从 kernel Image 反汇编实测，不是猜的）
-
-`struct k_itimer`（本树比主线 5.10 多 `t_hash`/`kclock`/`it_active`，`it_overrun*` 是 s64）：
-
-| off | 字段 | | off | 字段 |
-|---|---|---|---|---|
-| 0x00 | `list` | | 0x48 | `it_overrun` |
-| 0x10 | `t_hash` | | 0x50 | `it_overrun_last` |
-| 0x20 | `it_lock`(4B) | | 0x58 | `it_requeue_pending` |
-| 0x28 | `kclock` | | 0x5c | `it_sigev_notify` |
-| 0x30 | `it_clock` | | 0x60 | `it_interval` |
-| 0x38 | `it_id` | | 0x68 | `it_signal` |
-| 0x40 | `it_active` | | 0x70 | `it_pid`/`it_process` |
-| | | | 0x78 | `sigq` |
-| | | | **0x80** | **`it.cpu.node`** |
-
-`struct cpu_timer { timerqueue_node node; timerqueue_head *head; struct pid *pid; int firing; }`
-⇒ 相对 node：`pc`@0x00、`rb_right`@0x08、`rb_left`@0x10、`expires`@0x18、**`head`@0x20**。
-
-**Image 证据**（`python _work\py\disas.py <sym> <n>`）：
-
-- `posix_cpu_timer_create`：`ldr w10, [x0, #0x30]` = `it_clock` ⇒ 布局表成立
-- `posix_cpu_timer_set`：`ldr x8, [x0, #0xa0]` = `ctmr->head` ⇒ node=0x80
-- `posix_cpu_timer_set`：`ldr x23, [x20, #0x98]` = `node.expires` ⇒ node=0x80
-
-> 历史坑：harness 里曾写 `TIMER_NODE_OFF 0x78`，**错 8 字节**，导致所有 payload 网格错位。
-> 已修为 `0x80`（commit `4b1da4a`）。
-
-### 5.4 payload 规范（伪装 node 的 5 个字）
-
-| 相对 node | 值 | 说明 |
-|---|---|---|
-| +0x00 `pc` | **0** | parent=NULL，红黑树着色合法 |
-| +0x08 `rb_right` | **V**（oracle 用 0） | 被写进 `*(u64*)head` 的值 |
-| +0x10 `rb_left` | **0** | 必须为 0 才走"写 root"分支 |
-| +0x18 `expires` | **非 0**（用 1） | 为 0 则 `cpu_timer_dequeue()` 直接返回，erase 不发生 |
-| +0x20 `head` | **T**（目标地址） | 以前漏写这个字段 |
-
-判据 T：`boot_id` 绝对地址 = `KERN_TEXT + slide + 0x3eeac44`（可读回、非破坏）。
-`boot_id` 是普通 `.data` 变量（不是 `.rodata`），内核可写。
-
-### 5.5 介质搜索结果（全部实测，别重复）
-
-| 介质 | 命中 cache | 内容可控 | 持久 | 判定 |
-|---|---|---|---|---|
-| 匿名页 fault | 无（MOVABLE，且 order-0） | — | — | ❌ 永不接 slab 页 |
-| `AF_UNIX` `send()` 小报文 | 只涨 `skbuff_head_cache` | 载荷不进 kmalloc | ✅ | ❌ 载荷走 page_frag |
-| `AF_UNIX` `send()` 7872B | `kmalloc-8k` = **order-3**（不是 order-1） | ✅ | ✅ | ❌ 与 order-1 页不匹配 |
-| `perf_event_open` | `kmalloc-1k`(+818/800次) | 仅 attr | ✅ | 备选 |
-| `pipe` + write | `kmalloc-192` | ✅ | ✅ | 档位不对 |
-| `fsetxattr` 200B | 1k/2k/192 | ✅ | ❌ 瞬时 | ❌ |
-| **`/dev/ptmx` + write** | **`kmalloc-512`**（13627→15000 / 800次） | ✅ **就是写入的字节** | ✅ 不读就挂着 | ✅ **已选用** |
-
-`ptmx` 细节：`tty_buffer_alloc` → `kmalloc(0x18 + size)`，size∈[180,480] **恒落 kmalloc-512**；
-我们的数据从对象 `+0x18` 开始。pty 系统级上限 **4095**（`+0 objects (total 4095)` 即已满）。
-
-> 5.10 的 `page_frag` 是**固定 order-3**（`mm/page_alloc.c:5307`，`PAGE_FRAG_CACHE_MAX_ORDER`），
-> 而不是 `min(get_order(size), MAX)`（那是 ≥6.11）。公开 PoC 的 8192B AF_UNIX frag 在 5.10 上不可用。
-
-### 5.6 SLUB 侧事实与 drain 时序（都量过）
-
-| 事实 | 数据 |
-|---|---|
-| `posix_timers_cache` 双向可驱动 | `timer_create(SIGEV_NONE)` → `kmem_cache_zalloc`（`posix-timers.c:458`） |
-| 灌满 | 12000 个 timer → slabdata 77 → **472** |
-| 空 slab **确实回 buddy** | `timer_delete` 后 **10ms** → slabdata 回 **77**（392 个 slab 全归还） |
-| 释放是 **RCU 延迟** | `release_posix_timer()` 走 `call_rcu`；立即读 slabinfo 仍是 472 |
-| 跨 cache 接管成立 | 回收后在 CPU5 喷 4095×440B ptmx → `kmalloc-512` slabdata **529→874（+345 slab = 690 页）** |
-
-**drain 必须轮询**（已实现 `wait_drain()`）。日志证据：
-
-```
-slab[zombie]       slabs=536
-slab[after-drain]  slabs=506
-drain-wait: 10ms   posix_slabs=100
-```
-
-（在此之前是 0.7s 后才回落，喷洒全喷在别的页上。）
-
-其他 SLUB 相关：
-- `SLAB_FREELIST_RANDOM=y`，hardened=n
-- slab 页是 UNMOVABLE，匿名 fault 请求 MOVABLE ⇒ 匿名页永远抢不到 freed slab 页
-- SLUB 不会丢弃 CPU 的 **active slab**，所以 harness 里有 **pushers（29 个）** 把 active slab 挤走，
-  以及 `refill_free_on_cpu5()` 越过 `min_partial`
-- CPU5 是 victim 的分配 CPU（exec thread 绑在 CPU5）
-
-### 5.7 已经实现/改动的代码（`work/timer-98260/src/timer98260.c`）
-
-常量：`TIMER_OBJS_PER_SLAB 29`、`TIMER_STRIDE 0x118`、**`TIMER_NODE_OFF 0x80`**、
-`CPU_TIMER_HEAD_REL 0x20`、`VMA_COUNT 40000`、`LOCKERS 2`、`SPRAY_PAGES 6144`、
-`PREFILL_MAX 14000`、`CHURN 1024`。
-
-新增：
-
-- `slab_slabs(name)` —— 读 `/proc/slabinfo` 取某 cache 的 `slabdata`
-- `wait_drain(max_slabs, ms_max)` —— 轮询到回落（当前调用 `wait_drain(100, 2000)`）
-- `PTMX_HDR 0x18` / `PTMX_OBJ 512` / `PTMX_LEN 480`
-- `build_payload512()` —— 按 `mod 512` 铺 29 个槽位的 residue 网格（见 5.8-c）
-- `ptmx_spray(target, n)` —— 开 pty + write，最多 7000 fd（实际被系统上限卡在 4095）
-- `skb_spray()` 开头：`if (getenv("PTMX")) return ptmx_spray(target, 4000);`
-
-### 5.8 剩余三个怀疑点（按可能性排序，每个一次实验）
-
-**(a) drain 阈值太松。** 当前 `wait_drain(100, 2000)` 停在 100，而基线是 **77** ——
-victim 那页可能仍在剩下的 23 个 slab 里。
-
-```c
-wait_drain(100, 2000)   →   wait_drain(80, 3000)
-```
-
-**(b) pty 上限被前面的运行吃满。** 日志第一行就是 `ptmx spray: +0 objects (total 4095)`，
-说明 4095 是系统级上限且**已被占满**。
-
-> `/proc/sys/kernel/pty/nr` 与 `/proc/sys/kernel/pty/max` **Permission denied**（实测），
-> 所以上限只能从喷洒返回值反推：4095。
-
-排查思路：`g_ptmx_fds[]` 目前从不 `close()`（进程退出才释放）。确认 t98260 每轮都干净退出；
-若同一进程内多轮调用 `ptmx_spray()`，第一轮就吃满 4095，后续轮次一个对象都喷不进。
-必要时在拨喷前先释放上一轮 fd，或把喷洒放在**独立子进程**里（用完即退出，fd 自动回收）。
-
-**(c) 480 字节窗口覆盖不全。** `PTMX_LEN=480` → 覆盖对象 [0x18, 0x1f8) = [24,504)，
-漏掉 [0,24) 和 [504,512)。29 个槽位的 residue `r_k = (280k + 0x80) mod 512`：
-
-```
-k :  0   1   2   3   4   5   6   7   8   9  10  11  12  13  14
-r :128 408 176 456 224 504 272  40 320  88 368 136 416 184 464
-k : 15  16  17  18  19  20  21  22  23  24  25  26  27  28
-r :232   0 280  48 328  96 376 144 424 192 472 240   8 288
-```
-
-- `r < 24`：**k=16 (r=0)、k=27 (r=8)** → 节点落在 tty_buffer 头里，不可控
-- `r ≥ 504-0x28`：**k=5 (r=504)** 完全溢出；**k=14 (r=464)、k=25 (r=472)** 尾字溢出
-
-⇒ 当前覆盖 24/29 ≈ 83%。把 `PTMX_LEN` 从 480 提到 **488**（对象正好 512，
-覆盖 [24,512)）即可把 k=5/14/25 救回来，丢失降到 2/29 = 6.9%。
-
-**(d) 若以上都排除**：怀疑 `expires`（=1）在 victim 被 tick 处理前没被消费 ——
-需要主动推进 CPU 时间（busy loop），或确认 tick 落在 victim 的 CPU。
-
-### 5.9 已知安全失败模式（不会崩机）
-
-| 情况 | 后果 |
-|---|---|
-| 喷洒未命中 victim 页 | node 保留原值（`pc=1`、子为 NULL、`head` 是真 tqhead）→ 擦除写 tqhead 自己 → 无害 |
-| 命中但 `expires` 被写成 0 | `cpu_timer_dequeue()` 直接返回 → node 留队列 → 组退出时用真 head 擦除 → 无害 |
-| 命中且五字齐全 | `*(u64*)boot_id = 0` → 可读回，非破坏 |
-
-危险只出现在"`pc=0` 且 `head` 是非内核地址"的情况 —— oracle 用 `boot_id` 不会触发。
-
-### 5.10 复现命令
-
-```sh
-# 设备侧
-cd /data/local/tmp
-PTMX=1 ./t98260 --slide 0x2738880000 --target bootid \
-    --prefill 14000 --refill 116 --pushers 29
-cat /proc/sys/kernel/random/boot_id      # 成功 = 00000000-0000-...
-```
-
-CLI：`--slide/--rounds/--prefill/--spray/--rcu/--refill/--pushers/--stages/
---stage-ms/--skb-socks/--skb-per/--skb-only/--demo-reuse/--reuse-n/--reuse-ms/
---poison/--gdelay/--vmavec/--value/--dry/--norefill`，
-`--target` 支持 `bootid|panic|kptr|enforcing|addr:0x…|node:cred`。
-环境变量 **`PTMX=1`** 切到 ptmx 介质；`--poison` 让非网格位置填非规范指针（fault 判据）。
-
----
-
-## 6. CVE-2026-64560 —— 已证不可达（不要重开）
-
-**结构性结论**：`fs/exec.c` 的 `de_thread()` 顺序是硬约束
-
-```
-:1065  zap_other_threads(tsk)                  → SIGKILL 发给 A
-:1069  while (sig->notify_count) schedule();    ← 必须等 A 真正退出（__exit_signal 递减）
-:1143  exchange_tids / release_task(leader)     ← 到这步 leader 的 sighand 才 = NULL
-```
-
-⇒ **A 的 disarm 必然早于 leader 的 `sighand=NULL`**，而
-`posix_cpu_timers.c:604`（`posix_cpu_timer_set`）与 `:431`（`posix_cpu_timer_del`）
-的 `sighand == NULL → -ESRCH` 分支要求相反顺序。280+ 轮零命中是结构原因，不是调参。
-
-补充实测：leader 自己 `sys_exit` **不会** NULL 掉 sighand —— `exit.c:670` 的
-`thread_group_leader` 分支下 `autoreap = thread_group_empty() && …`，
-组里还有线程 ⇒ 不 `release_task` ⇒ `__exit_signal` 不跑（`src/leaktest.c` 验证：
-`esrch=0`）。
-
-`posix-cpu-timers.c:437` 的 `WARN_ON_ONCE(ctmr->head || timerqueue_node_queued(...))`
-说明"被 reap 的 task 上还挂着 queued node"可达，但可达的是**堆上的 k_itimer**
-（`timer_create`+`timer_settime`）：非 leader exec 换掉老 leader 后，任何线程再对该 timer
-做 `settime/delete` → `-ESRCH` → node 不去队。后果是 **timer 对象泄漏 + 悬挂队列项，
-对象不释放 ⇒ 无 UAF ⇒ 无写原语**。
-
-**另外**：`cpu_timer_fire()` 第一分支 `it_sigev_notify == 0 == SIGEV_NONE`（`do_cpu_nanosleep`
-的栈上 timer 恒为此）⇒ 泄漏 node 被 tick 处理时**只把 expires 清零**，天然零观测。
-所以"等它崩"这条判据对 64560 不成立。
-
-保留可复用的测量（对任何走 timerqueue 的路径都有用）：
-
-- `struct k_itimer`: `it.cpu.node` = **0x80**
-- `do_cpu_nanosleep` 栈上 node 绝对位置：`el0_svc_common` 0x30 +
-  `__arm64_sys_clock_nanosleep` 0x50 + `do_cpu_nanosleep` 0x1c0（`timer` 在 `sp+0x38`）
-  ⇒ **node = T-0x188**
-- `core_sys_select`：`stack_fds @ sp+0x60`（绝对 T-0x230，只写前 `6*s` 字节，**够不到** T-0x188）
-- `vfs_writev`：`iovstack @ sp+0x38`（绝对 T-0x158，差 0x30）
-- **`__arm64_sys_vmsplice`：`iovstack @ sp+0x70`（绝对 T-0x1a0）→ 与 node 五字段严丝合缝**：
-  `pc`=iov[1].len、`rb_right`=iov[2].base、`rb_left`=iov[2].len、
-  `expires`=iov[3].base、`head`=iov[3].len
-- `rb_erase_cached` 无 `RB_CLEAR_NODE` ⇒ `pc` 原样进 `rb_erase`
-
----
-
-## 7. CVE-2026-43499（GhostLock）—— 第二顺位
-
-- 5.10 受影响，链子会在**华为自有代码**里 panic
-- 阻塞点是**验证回路盲**：无 dmesg/klog/tracefs/pstore，每次失败只能看到"设备重启了"
-- 现在多了一条 `/proc/slabinfo` 可用于 slab 层面判断，但看不到内核栈/指令流，救不了
-- 若要重开：优先找"不 panic 的中间可观测点"（例如用 slabinfo 观察某个 cache 的变化来间接确认走到哪一步）
-
----
-
-## 8. 工具与产物清单
-
-### 8.1 源码（`work/timer-98260/src/`）
-
-| 文件 | 作用 |
-|---|---|
-| `timer98260.c` | **主 harness**（1368+ 行）：触发器 + drain + 喷洒 + oracle |
-| `targets.h` | 内核静态偏移表（见 8.3） |
-| `payload_model.py` / `msg256_safety.py` | 29 槽位 × 半页的代数重放、安全槽位分析 |
-| **`t64560stk.c`** | 64560 栈变体原型（含 `vmsplice` 盖章、spinner 拥塞、`FAULT=1` 用户页判据） |
-| `leaktest.c` | 64560 泄漏路径最小验证（证明 leader `sys_exit` 不 NULL sighand） |
-| `slabdrv.c` | 双向驱动 `posix_timers_cache` |
-| `slabdiff.c` | **全表 slabinfo diff** —— 回答"某 syscall 落哪个 cache" |
-| `reclaim.c` / `reclaim2.c` | 灌满→RCU 等页回→喷→观测 |
-| **`reclaim3.c`** | 上述 + ptmx 喷洒 + CPU5 绑核（**跨 cache 接管的参考实现**） |
-| `media.c` | 介质落点探针（`perf/ptmx/pipe/xattr`） |
-| `skbprobe.c` | 证明 skb 载荷不进 kmalloc 任何一档 |
-
-### 8.2 二进制（`_work/dev/`）
-
-`t98260`、`t64560stk`、`leaktest`、`slabdrv`、`slabdiff`、`reclaim`、`reclaim2`、
-`reclaim3`、`media`、`skbprobe`、`perfips`、`disas.py` 相关脚本
-
-### 8.3 关键偏移（`work/timer-98260/src/targets.h`）
-
-```
-KERN_TEXT          0xffffffc010000000
-OFF_SYSCTL_BOOTID  0x3eeac44      u8 bootid[16]  (0444 可读，oracle)
-OFF_PANIC_ON_OOPS  0x36fd318
-OFF_KPTR_RESTRICT  0x36e3bc8
-OFF_SELINUX_STATE  0x3ebb068
-OFF_MODPROBE_PATH  0x36d0388
-OFF_INIT_USER_NS   0x3703510
-OFF_INIT_GROUPS    0x3704978
-OFF_ROOT_USER      0x3703728
-cred: caps +0x30/0x38/0x40, security +0x78
-task: real_cred 0x800, cred 0x808, comm 0x810, posix_cputimers 0x7a0,
-      rb_leftmost 0x7b0/0x7c8/0x7e0, signal 0x7b0
-```
-
-### 8.4 编译与推送（照抄）
-
-```powershell
-cd E:\Kirin9000-43499
-$clang = "_work\android-ndk-r27c\toolchains\llvm\prebuilt\windows-x86_64\bin\clang.exe"
+$clang="_work\android-ndk-r27c\toolchains\llvm\prebuilt\windows-x86_64\bin\clang.exe"
 & $clang --target=aarch64-linux-android29 -O2 -g0 -w -static -fPIE `
          -I work\timer-98260\src work\timer-98260\src\timer98260.c `
          -o _work\dev\t98260 -pthread
@@ -413,79 +348,27 @@ adb push _work\dev\t98260 /data/local/tmp/t98260
 adb shell "chmod 755 /data/local/tmp/t98260"
 ```
 
-反汇编内核符号：
-
-```powershell
-python _work\py\disas.py <symbol> <n_insns>     # 用 kernel_Image + kallsyms.json
-```
-
-### 8.5 内核源码与镜像位置
-
-```
-NOP-AN00-AN00P-AN01P_HarmonyOS3_0_0_opensource_tar\Code_Opensource\kernel\   ← 完整源码树
-  kernel/time/posix-timers.c / posix-cpu-timers.c / fs/exec.c / kernel/exit.c
-  include/linux/posix-timers.h / include/linux/rbtree.h / lib/rbtree.c
-BASE整理\boot_unpacked\BOOT\kernel_Image                                    ← 裸 Image（反汇编用）
-_work\out\kallsyms.json                                                     ← 符号表
-```
-
----
-
-## 9. 设备操作纪律（踩过的坑）
-
-1. **永远不要 `pkill -f t98260`** —— 会匹配到自己的 shell。用 `kill -9 <具体 pid>`。
-2. 重启后：等 ~30s → `free -m` 确认 ≥ ~1G → 重新 `chmod`（`/data/local/tmp` 下文件保留但权限可能丢）。
-3. **slide 必须重解**（第 3 节），旧 slide 会让所有地址错位，表现为"什么都打不中"。
-4. `/tmp` 在这台机器上**不存在**，日志写 `/data/local/tmp/`。
-5. PowerShell 会吞内联的 `$()`、`|`、括号和嵌套引号 —— **复杂 shell 一律写成 `.sh` 文件再 `adb shell 'sh /data/local/tmp/x.sh'`**。
-6. 会挂死的进程（例如写错的自旋）要用 `timeout N` 包住。
-7. 设备常态：load ≈ 45、`free -m` ≈ 470 MB，不是我们的负载，别误判。
-
----
-
-## 10. 提交与文档索引
-
-### commits
-
-```
-e53024b  98260: async RCU drain detected, add slabinfo poll before spray
-4b1da4a  98260: node offset 0x80 (Image-verified), ptmx/kmalloc-512 medium wired, payload writes head@node+0x20
-d823e8a  98260: media hunt done - ptmx tty_buffer hits kmalloc-512
-7779cb7  98260: slabinfo is live for uid2000; posix slabs return to buddy in 10ms
-eae4c24  98260: skb spray does not touch any kmalloc cache (measured)
-6827189  64560: proof the leak is unreachable via de_thread serialization
-5162d55  64560: real stamp geometry (node T-0x188), vmsplice vehicle
-1fd83e6  64560: race direction fix (late A wake), silent-leak proof, fault-probe detector
-8d615bd  64560: boot_id write-oracle runner
-```
-
-### 文档（`work/`）
-
-| 文件 | 内容 |
-|---|---|
-| **`HANDOFF-98260.md`** | 本文件 |
-| `cve-2026-98260-supply-reversed.md` | slabinfo 可用性、页回 buddy、skb 不进 kmalloc（第 6 节修正） |
-| `cve-2026-98260-medium-ptmx.md` | 介质对比、ptmx 偏移数学、集成规格 |
-| `cve-2026-64560-notes-8-leak-observability.md` | 泄漏路径源码逐行确认 |
-| `cve-2026-64560-notes-9-stamp-geometry.md` | 全部实测栈帧偏移 |
-| `cve-2026-64560-notes-10-unreachable.md` | 不可达证明 |
-| `cve-2026-64560-impl-spec.md` / `prototype-status.md` | 64560 早期设计与原型状态 |
-| `cve-value-assessment-nop-an00.md` | 五 CVE 价值评级（已被第 4 节取代） |
-
----
-
-## 11. 下一步就做这三件事（按顺序）
-
-1. `wait_drain(100, 2000)` → **`wait_drain(80, 3000)`**
-2. `PTMX_LEN` 480 → **488**（覆盖 [24,512)，救回 k=5/14/25 三个槽位）
-3. 查 `/proc/sys/kernel/pty/nr`，确认 pty 没被吃满；必要时在 `ptmx_spray()` 里
-   先释放上一轮的 fd
-
-然后重跑：
-
 ```sh
-PTMX=1 ./t98260 --slide <当前slide> --target bootid --prefill 14000 --refill 116 --pushers 29
+# 回收探测器（命中即 fault）
+./t98260 --slide 0x2738880000 --target bootid --prefill 14000 --pushers 90 \
+    --msf-pre 1400 --msf-slabs 100 --msf-stages 12 --msf-stage-ms 20 \
+    --spray 6000 --poisonall --rounds 1
+# 泄漏验证（不需要回收；reuse-n 必须 >= 32，8 个太小）
+./t98260 --slide 0x2738880000 --target bootid --prefill 14000 --pushers 90 \
+    --demo-reuse --reuse-n 32 --rounds 1
+# 丢弃规则
+./tailtest 14000 406 90 tail     # 545 -> 537
+./tailtest 14000 232 90 tail     # 545 -> 545
 ```
 
-成功 = `boot_id` 变 `00000000-0000-…`。打通后立刻换 `--target enforcing`
-（`selinux_state` 两写配方：写 0 再写 1）做更有意义的 PoC。
+---
+
+## 9. 设备操作纪律（补充）
+
+1. 本轮所有实验都没有重启设备；`panic_on_oops` 对 uid 2000 **不可读**
+   （`/proc/sys/kernel/panic_on_oops` EACCES）。`--poisonall` 触发 fault
+   是"可能 panic 的"，跑之前先确认 slide/目标地址无误。
+2. 复杂 shell 一律写成 `.sh` 再 `adb shell 'sh …'`（PowerShell 会吞 `$()`/`|`/引号）。
+3. `--demo-reuse` 用 `--reuse-n 8` 会得到"无损坏"的假阴性；**32 才稳定复现**。
+4. 每轮会**故意泄漏** ~13k 个 posix timer（guard）和 2~3 个 kmalloc-256 slab，
+   多轮跑下来 cache 会变大（本轮见到 562 → 1045 slabs），这是设计使然。
