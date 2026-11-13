@@ -1,0 +1,15 @@
+route(select_stack): anchor sweep and a payload-page value for the planted pointer
+
+With the trigger fixed, a surviving run means the chain walked the forged node,
+executed the store and took the !rt_mutex_owner() early return, so survival is
+now the success criterion.
+
+* GLK_SWEEP / GLK_SWEEP_IDX: one lock-window candidate per route invocation
+  (wrapping).  Sweeping eight anchors gave six usable ones, the most useful
+  being cpuregs_kobj_type.sysfs_ops (a sysfs attribute read exercises it).
+* GLK_CLEAN_SAFE_R: R doubles as the planted value and as the node the follow-up
+  rt_mutex_enqueue() walks, so R+0x08/R+0x10/R+0x48 must be zero.  fake_fops
+  points at the file_operations table, whose first entries are non-zero and make
+  the walk fault (measured); payload_base+0xF00 is an untouched all-zero tail of
+  the same page, and planting it makes the anchor run survive - i.e. a pointer
+  into memory we control now sits in a real kernel pointer slot.
