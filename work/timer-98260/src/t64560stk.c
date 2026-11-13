@@ -76,8 +76,22 @@ static int locker_fn(void *a)
 {
     int prot = PROT_NONE;
     (void)a;
+    logf_("  locker entry\n");
     prctl(PR_SET_PDEATHSIG, SIGKILL);
     pin_cpu(1);
+    {
+        struct timespec t0, t1;
+        long rc;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        rc = syscall(SYS_mprotect, g_frag, g_frag_len, PROT_NONE);
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        logf_("  locker: mprotect(%lu)=%ld errno=%d in %ldus\n",
+              (unsigned long)g_frag_len, rc, rc < 0 ? errno : 0,
+              (long)((t1.tv_sec - t0.tv_sec) * 1000000 +
+                     (t1.tv_nsec - t0.tv_nsec) / 1000));
+        prot = PROT_READ;
+        __sync_fetch_and_add((int *)g_ham + 1, 1);   /* 报“已持过锁” */
+    }
     while (!g_ham_stop) {
         syscall(SYS_mprotect, g_frag, g_frag_len, prot);
         prot = (prot == PROT_NONE) ? PROT_READ : PROT_NONE;
@@ -174,8 +188,13 @@ static void child_main(int etid_fd, int g_fd)
 {
     pthread_t th;
     g_tgid = (pid_t)syscall(SYS_gettid);
-    if (open_frag(VMA_COUNT) < 256)
-        _exit(2);
+    {
+        int n = open_frag(VMA_COUNT);
+        logf_("  child: %d VMAs fragmented (%lu bytes)\n", n,
+              (unsigned long)g_frag_len);
+        if (n < 256)
+            _exit(2);
+    }
     for (int i = 0; i < LOCKERS; i++)
         if (spawn_helper(locker_fn) < 0)
             _exit(2);
@@ -282,6 +301,7 @@ int main(int argc, char **argv)
     }
     close(pfd[1]);
     close(p2c[0]);
+    g_tgid = c;                     /* killer 要用 P 侧的副本 */
 
     /* 读 B 的 tid */
     if (read(pfd[0], &g_etid, sizeof(g_etid)) != sizeof(g_etid)) {
@@ -295,6 +315,18 @@ int main(int argc, char **argv)
     pthread_t kt;
     g_kill_run = 1;
     pthread_create(&kt, NULL, killer, NULL);
+    /* 等两个 locker 都真正持过一次写锁，再放 B 去 exec */
+    {
+        int waited = 0, up = 0;
+        while (waited < 2000) {
+            up = *((int *)g_ham + 1);
+            if (up >= 2)
+                break;
+            usleep(20000);
+            waited += 20;
+        }
+        logf_("lockers_up=%d after %dms\n", up, waited);
+    }
     if (write(p2c[1], &g, 1) != 1)
         logf_("G write failed\n");
 
