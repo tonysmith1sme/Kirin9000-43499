@@ -252,14 +252,14 @@ wait_drain(100, 2000)   →   wait_drain(80, 3000)
 ```
 
 **(b) pty 上限被前面的运行吃满。** 日志第一行就是 `ptmx spray: +0 objects (total 4095)`，
-说明 4095 是系统级上限且**已被占满**。先查：
+说明 4095 是系统级上限且**已被占满**。
 
-```sh
-cat /proc/sys/kernel/pty/nr /proc/sys/kernel/pty/max
-```
+> `/proc/sys/kernel/pty/nr` 与 `/proc/sys/kernel/pty/max` **Permission denied**（实测），
+> 所以上限只能从喷洒返回值反推：4095。
 
-若 `nr` 接近 `max`：说明有 pty 泄漏（进程退出应释放）。确认 t98260 退出干净，
-或在喷洒前先 `close()` 掉上一轮持有的 fd（`g_ptmx_fds[]` 目前从不释放）。
+排查思路：`g_ptmx_fds[]` 目前从不 `close()`（进程退出才释放）。确认 t98260 每轮都干净退出；
+若同一进程内多轮调用 `ptmx_spray()`，第一轮就吃满 4095，后续轮次一个对象都喷不进。
+必要时在拨喷前先释放上一轮 fd，或把喷洒放在**独立子进程**里（用完即退出，fd 自动回收）。
 
 **(c) 480 字节窗口覆盖不全。** `PTMX_LEN=480` → 覆盖对象 [0x18, 0x1f8) = [24,504)，
 漏掉 [0,24) 和 [504,512)。29 个槽位的 residue `r_k = (280k + 0x80) mod 512`：
