@@ -146,7 +146,64 @@ __rb_change_child(node, tmp, pc & ~3, head);
 
 ## 2. 当前卡点：页回收（唯一未打通的一环）
 
-已经做到：
+### 2.0 本轮新增的三条硬证据（都已实测，别再重复）
+
+**(a) 失败路径确实跳过定时器清理 —— 漏洞前提成立。**
+本机 `fs/exec.c:1282` 起：
+
+```c
+	retval = exec_mmap(bprm->mm);
+	if (retval)
+		goto out;                 /* <- 我们走这里：不清理定时器 */
+
+	bprm->mm = NULL;
+#ifdef CONFIG_POSIX_TIMERS
+	spin_lock_irq(&me->sighand->siglock);
+	posix_cpu_timers_exit(me);        /* 修复补丁就是把它挪到 de_thread 之后 */
+	spin_unlock_irq(&me->sighand->siglock);
+	exit_itimers(me->signal);
+	flush_itimer_signals();
+#endif
+```
+
+`exec_mmap` 被 SIGKILL 打断 → `goto out` → 节点留在 `B->posix_cputimers` 里，
+k_itimer 由 `do_exit`（`group_dead` 为真）里的 `exit_itimers` 经 `call_rcu` 释放，
+擦除发生在 `release_task(B)` 里。**与 CVE 描述逐字一致。**
+
+**(b) 计时器确实被释放了（不是泄漏）。** `--dry` 连跑 30 轮、`--prefill 0`，
+`posix_timers_cache` 的 `num_objs` 2117 → 2030（无逐轮增长）⇒
+`exit_itimers` → `release_posix_timer` → `call_rcu` 链是通的。
+
+**(c) 毒化实验：擦除从未触及我们控制的任何内存。**
+`--poison` 把 payload 里除 29 个网格位外的每 8 字节都填
+`0xdead000000001000`（非规范地址）。若槽位相位不对，`rb_erase` 会解引用毒值 →
+必然 fault。实测一轮：**10560 个毒化 8K skb 对象 + 1100 个 anon 页**，内核既不崩、
+oracle 也不变。⇒ 页回收没成功，不是"相位错了"。
+
+### 2.1 为什么 anon 页永远拿不到这个块（已修正的方向）
+
+SLUB 把丢弃的 order-1 slab 还给 buddy 的 **order-1 空闲链表**，而
+`__rmqueue()` 从请求阶开始**向上**找：只要有 order-0 空闲页，4 KiB 的匿名页缺页
+就永远不会去切 order-1 块。本机常驻 ~280 MB order-0 空闲，所以 anon spray
+在原理上就不可能拿到它。
+
+现在改用 **排队未读的 AF_UNIX SOCK_DGRAM**：`__alloc_skb()` 走
+`kmalloc_reserve(len + SKB_DATA_ALIGN(sizeof(skb_shared_info)))`，`len = 7872`
+时刚好 8192 → **kmalloc-8k cache，slab 是 order-1 且 1 obj/slab**，
+用户数据落在对象 offset 0，且 datagram 排队期间对象一直属于我们。
+`new_slab()` → `alloc_pages(order 1)` 才会去拿 buddy 的 order-1 链表。
+实测每轮可稳定累积 10000+ 个 7.5 MiB 级的 8K 对象。
+
+**仍未命中**：说明那个 slab 在擦除发生时并没有作为空闲页出现在 buddy 的
+order-1 链表上。剩下两个候选原因：
+
+1. 受害者 slab 里混进了别人的 timer（设备上约 1800 个系统 timer 在 churn）。
+   已用"prefill 紧跟 arm"把窗口压到微秒级（见 §1.5），但不能完全排除。
+2. slab 变空时 `nr_partial < min_partial(5)`，于是被挂到 partial 链表而不是丢弃，
+   之后再也没有 free 落到它上面。已试过 `--refill`（先填满再释放）去激活，
+   未见效，但 refill 本身的释放也是 `call_rcu` 延迟的，时序没对齐。
+
+### 2.2 已做到（可复用的部分）
 
 * 触发器确定性命中、exec 未提前失败（`execve returned` 分支从不触发）；
 * `free_prefill()` 之后 `posix_timers_cache` 的 slab 数从 163 掉到 61，
@@ -177,25 +234,41 @@ __rb_change_child(node, tmp, pc & ~3, head);
 
 ## 3. 下一步（按性价比排序）
 
-1. **给 posix_timers_cache 施加"全局收缩"**：`/sys/kernel/slab/posix_timers_cache/shrink`
-   是 root-only；但 `echo 2 > /proc/sys/vm/drop_caches` 也不可写。替代：
-   在 drain 后用**大量跨 cache 的分配/释放**把 `cpu_partial` 顶掉并触发
-   `unfreeze_partials`（现在是每段 20 ms 喷 500 页，可以改成"先 alloc 再 free
-   一轮 kmalloc-8k"）。
-2. **换 1:1 的回收介质**：`kmalloc-8k` 的 slab 恰好是 order-1、1 obj/slab，
-   一旦拿到就是整块 8 KiB 由我们全权控制。可用面（uid 2000 + SELinux
-   enforcing 下需先验证）：`setxattr(user.*, ~8144 B)`（`simple_xattr` 头 0x20，
-   payload 需整体后移 0x20）、`add_key("user", ~8168 B)`（`user_key_payload` 头
-   0x18）。这两者比 anon 页更可能直接吃到刚释放的 order-1 块。
-3. **把 `pc` 换成"节点自身地址"**（self-parent 模式）就能拿到**写内核指针**的
-   能力，进而 `task->cred = 我们控制的页`（伪 cred 需要 `init_user_ns` /
-   `root_user` / `init_groups`，这些 offset 已经在本目录 `targets.h` 里备好，
-   slide 已知）。前提仍是先打通 §2。
-4. **另辟蹊径拿可观测性**：`HW_BREAKPOINT`（`CONFIG_HAVE_HW_BREAKPOINT=y`）
-   本可给任意内核地址做读写命中计数，`_work/dev/bpaddr.c` 已写好但
-   `perf_event_open(PERF_TYPE_BREAKPOINT)` 目前返回 EINVAL，需要查
-   arm64 `arch_parse_hw_breakpoint` 的长度/对齐约束（大概率是 `bp_len` 与
-   `HW_BREAKPOINT_X` 的组合限制）。修好后可用 W 断点给"写是否落地"做通用 oracle。
+1. **把"空 slab 一定被丢弃"变成确定事件**：在 spray *之前*，用一个 pinned 到同
+   CPU 的线程做 `nr_partial` 灌水——先制造 ≥6 个只含 1 个存活对象的 partial slab
+   （这样 `nr_partial >= min_partial`），再释放受害 slab 剩下的对象；关键是让
+   **受害 slab 变空的那一次 free 发生在 nr_partial 已经足够大之后**。
+   目前的 `free_prefill()` 是按创建序 free 的，理论上满足，但 refill 的 RCU 延迟
+   把顺序打乱了，需要把它改成"先等 refill 的 RCU 回调落地，再 free prefill"。
+2. **验证受害者 slab 是不是我们的**：给 prefill 用满一个整 slab 的边界
+   （`prefill ≡ 0 mod 29` 之后单独再建 victim），或者干脆把 victim 用
+   `--prefill 28` 制造"victim 独占一个新 slab 的其余空位"的布局。
+3. **换 1:1 介质**（已备好 skb 路）：确认 skb 对象的 `skb->data` 偏移在某些
+   路径上不是 0（例如 `SO_SNDBUF` 之外走 frag 时），必要时用
+   `--poison` 对偏移做一次扫描标定。
+4. **拿通用写 oracle**：修 `_work/dev/bpaddr.c`（`PERF_TYPE_BREAKPOINT` 目前
+   EINVAL）。`CONFIG_HAVE_HW_BREAKPOINT=y` + `paranoid=-1`，理论上能给任意内核地址
+   装 W 断点做命中计数；届时"写是否落地"就有直接读数，不必再靠 boot_id。
+5. 打通后：`pc = 节点自身地址`（self-parent）→ 写内核指针 → `task->cred = 我们
+   控制的页`，伪 cred 需要的 `init_user_ns`/`root_user`/`init_groups` offset 已在
+   `targets.h`，slide 已知。
+
+## 3.1 试过且无效的路子（省得重走）
+
+| 尝试 | 结果 |
+|---|---|
+| anon 页 spray（6144 / 16384 / 20000 / 20646 页，分 30 段连续喷） | 无效（原理上就够不着 order-1 链表） |
+| 与 drain 同 CPU（CPU 5）喷 anon 页 | 无效 |
+| `--refill`：填满活跃 slab 再释放以触发 discard | 无效（refill 的 free 也是 RCU 延迟） |
+| `--norefill` | 无效 |
+| rcu 等待 60 / 200 / 300 / 400 ms | 无效 |
+| prefill 512 / 2048 / 3000 | 无效 |
+| `setxattr(user.*, 8144)` | fs 上限：E2BIG |
+| `add_key("user", 8168)` | SELinux：EACCES |
+| `io_uring_setup(128)`（SQE 数组正好 `__get_free_pages(order 1)` 且可写） | 内核未编译 io_uring：ENOSYS |
+| `bpf(BPF_MAP_CREATE, value=8000)`（`bpf_map_area_alloc` → kmalloc-8k） | EPERM |
+| 目标设 `addr:0x1`（必崩地址）验证擦除是否落地 | 不崩 |
+
 
 ---
 
