@@ -47,3 +47,7 @@ _work/android-ndk-*.zip
 _work/bisect.bin
 _work/t*.c
 
+
+# External CVE analysis clones
+CVE-2026-98260-Analysis/
+
