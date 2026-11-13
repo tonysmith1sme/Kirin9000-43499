@@ -53,3 +53,9 @@ CVE-2026-98260-Analysis/
 
 SamTimer/
 
+
+# static NDK binaries built this round (sources are tracked)
+_work/dev/t98260
+_work/dev/perfips
+_work/dev/perfchain
+_work/dev/bpaddr
