@@ -50,6 +50,27 @@
 按本机 `kernel/locking/rtmutex.c` 推演，我们这套取值**本应安全**，说明仍有字段/地址假设不成立。
 设备无 root、无 console，`/proc/sys/*`、`dmesg`、`pstore` 均不可读，只能靠"存活/panic"做粗粒度二分。
 
+## 2026-11-13：改走 CVE-2026-98260 的写原语（`work/timer-98260/`）
+
+43499 的 PI 链在本机被厂商代码堵死，改用 98260：同样是 `rb_erase()`，但擦除点在
+`release_task()` 里（`cleanup_timerqueue → timerqueue_del`），不经 rt-mutex。本轮打通的：
+
+- **KASLR slide 已能在无 root 下解出** ✅ 本机 `perf_event_paranoid = -1`，内核只读
+  `PERF_COUNT_SW_CPU_CLOCK` + `PERF_SAMPLE_IP` 给出的 `regs->pc` 未做 PAC 签名；
+  `.text` 边界把 slide 收敛到 128 KiB 窗口，再由 512 个采样点全部落在已知符号内唯一定解
+  （`_work/dev/perfips.c` + `_work/py/get_slide.py`）。
+- **免 ftrace 拿到 `posix_timers_cache` 几何** ✅ `/proc/slabinfo` 本机世界可读：
+  `objsize 280 / 29 objs / 2 pages`（order-1），并用镜像反汇编交叉验证
+  `it.cpu.node = +0x78`、`cpu_timer.head = +0x98`、`bases[i].rb_leftmost = 0x7b0/0x7c8/0x7e0`。
+- **写原语代数离线穷举证明** ✅ 伪节点 `pc=0, rb_right=0, rb_left=T` ⇒ `*(u64*)T = 0`，
+  无 WARN、清理循环一次即止、猜错则无害（`work/timer-98260/payload_model.py`）。
+- **触发器在本机确定性命中** ✅ 用 `tgkill(tgid,etid)` 的 ESRCH 精确判定"已过 `de_thread()`
+  的 `exchange_tids()`"，`waitid(WNOWAIT)` 扣住僵尸再回收；40000 VMA 碎片区实测
+  `mprotect` 持写锁 44–130 ms，exec 必阻塞在可中断读锁。
+
+**仅剩卡点**：受害者 slab 始终没成为"空且被丢弃"的页（把目标设成 `0x1` 也不崩，说明擦除
+从未落到我们的 payload）。详见 `work/timer-98260/README.md` §2–§3。
+
 ## 复现用法
 
 ```sh
