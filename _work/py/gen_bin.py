@@ -62,7 +62,7 @@ SECTIONS = [
         ("slide_nfulnl_logger", O('nfulnl_logger')),
         ("slide_loggers_0_1", LOGGERS_0_1 - TEXT),
         ("slide_boot_id", BOOT_ID - TEXT)]),
-    ("kernel", [("kernel_phys_load", 0x80000000),
+    ("kernel", [("kernel_phys_load", 0x80080000),
                 ("kernel_phys_offset", 0x80000000),
                 ("kernelsnitch_collisions", 4), ("mm_struct_sz", 960)]),
     ("execution.recommended_cpus", [("main", 4), ("consumer", 5)]),
