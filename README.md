@@ -182,10 +182,12 @@ leaf 写（`value = 0`）的 `pc` 必须是 **RB_RED**：`rbtree_augmented.h:221
 
 ## 8. 卡点与下一步（按代价排序）
 
-1. **P0 写入落地（当前唯一硬卡点）**：`GLK_ORDERED=1` 时链确实跑到伪 waiter
-   （pstore 抓到 `rt_mutex_adjust_prio_chain+0x1f8`），但尾巴在伪 task 上野读 panic；
-   不带 ORDERED 则 `consumer_success=0`（3 ms 超时），写不落地。下一步是 ORDERED 形状矩阵
-   （`+OWNER_INIT` / `+TASK_INIT` / `+NO_LOCK` / 去 `FAKE_TOP`），判据 = `boot_id` 是否变 + 是否 panic。
+1. **P0 写入落地（当前唯一硬卡点）**：`GLK_ORDERED=1` 时链确实跑到伪 waiter，但死在
+   `rt_mutex_adjust_prio_chain+0x1f8` 的 `ldar w8,[x25]`（`x25 = waiter->lock`，值是**已释放栈帧残留的
+   用户态指针**）⇒ **盖章漏掉了 waiter 的 `0x38`**；不带 ORDERED 则链根本不走到 `rt_mutex_dequeue()`。
+   §61 给了反汇编与三组 `fd_set` 的窗口错位分析。下一步：`GLK_VERIFY_PAGE` 探出实际覆盖面，
+   再做“第二组补盖章”（`GLK_TWO_PASS` 的第二遍不应固定 `shift=8`）。**注意：`MemFree < ~250 MB`
+   会让进程在 post-spray settle 里被 OOM 杀掉，看起来像“没落地”，实验前先冷启。**
 2. **P1 把 `boot_id` 升级成 kread**：`kernel.hostname` 的 `ctl_table.data` 在 `.data`，
    把它改成任意可写地址后 `cat /proc/sys/kernel/hostname` 会打印该地址起 ≤64 字节
    ⇒ 通用读（顺带白拿 slide：读任一 `proc_handler` 就是 text 指针）。
