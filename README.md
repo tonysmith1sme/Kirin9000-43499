@@ -1,91 +1,226 @@
-# CVE-2026-43499 (GhostLock) — HUAWEI NOP-AN00 复现工作区
+# CVE-2026-43499 (GhostLock) — HUAWEI NOP-AN00 进展报告
 
-目标设备：`NOP-AN00`（Kirin 9000 / `hisilicon,baltimore`），HarmonyOS 3.0.0，
-内核 `Linux 5.10.43 #1 SMP PREEMPT Thu Aug 20 18:03:37 CST 2026`，`uname -r = 5.10.43`。
+目标设备：`NOP-AN00`（Kirin 9000 / `hisilicon,baltimore` / DT `kirin9000`），HarmonyOS 3.0.0，
+内核 `Linux 5.10.43 #1 SMP PREEMPT`（`uname -r = 5.10.43`，`39-bit VAs`，SELinux enforcing）。
 
-本仓库只保存**可复现的代码、配置、脚本与分析结论**；厂商全量包、解包镜像、
-内核源码 tar、NDK 与外部 clone 都在 `.gitignore` 里。
+约束（用户给定，不可放宽）：不解 BL 锁、不用工程机、无第二台设备、只有 uid 2000 的 `shell` 域。
+本仓库只保存**可复现的代码、脚本、配置与结论文档**；厂商全量包 / 解包镜像 / 内核源码 tar /
+NDK / 外部 clone 都在 `.gitignore` 里。
 
-## 目录
+> 本 README 聚焦 **CVE-2026-43499**。同仓库的 CVE-2026-98260（`release_task()` 里的
+> `rb_erase`）作为备用写原语另见 `work/timer-98260/`，本文不展开。
+
+---
+
+## 1. 一句话现状
+
+> 已经拿到**确定性触发 + 任意目标 8 字节“指针写” + `.data` 落点可算 + 用户态读回**；
+> 缺口只剩两处：**写入落地还不够稳**（本轮 1/4），以及**华为 HKIP critdata 会在改动
+> cred/临界数据后把设备打死**。
+
+## 2. 能力阶梯（每条都有真机或反汇编证据）
+
+| 级别 | 能力 | 状态 | 证据 |
+|---|---|---|---|
+| L1 | KASLR slide | ⚠️ 有（`perf` 采样），大 slide 下偏 0x1480000 | §59.5、`_work/pstore_r59.txt` |
+| L2 | 触发器：`CMP_REQUEUE_PI → EDEADLK` 回滚留悬空 `pi_blocked_on` | ✅ 确定性（`errno=35`） | 各轮日志 |
+| L2' | 伪 `rt_mutex_waiter` 盖章（pselect `fd_set`） | ✅ 稳定 | `stamp: pc=… right=… left=…` |
+| L2'' | **任意目标 8 字节写**（值 = 任选“可写地址”） | ✅ 真机 | §15.11、§21.2；本轮 §59.2 |
+| L2b | 写 kernel `.data`（`ashmem_misc.fops`、`pid_max`、`boot_id` …） | ✅ 落点可算 | §59.2：`boot_id` 读回 |
+| L2c | **用户态读回** | ✅ 新 | `/proc/sys/kernel/random/boot_id` |
+| L2d | 通用 kread（借 sysctl `data` 指针） | ⬜ 已通设计，未实施 | §59.7 P1 |
+| L3 | `task->cred = <我方页>` 生效 | ✅ 生效 | 崩溃点出现在 `__arm64_sys_getuid` / `selinux_file_permission` |
+| L4 | 页归属（让泄漏块变成我们 send 的那一页） | ❌ 卡住 | §37–§39（SLUB `min_partial`） |
+| L5 | uid 0 且进程存活 | ❌ HKIP 阻断 | §59.4（critdata `BUG()`） |
+| L6 | KernelSU 模块加载 / handoff | ❌ 未开始 | — |
+
+## 3. 漏洞本体的写原语（代数已定死）
+
+`CMP_REQUEUE_PI` 的 `EDEADLK` 回滚让 `task->pi_blocked_on` 悬空；随后 `rt_mutex_dequeue()`
+把**我们伪造的节点**交给 `rb_erase_cached()`。走 `!child` 臂（`rb_right = 0`，`rb_left = T`）：
+
+```c
+/* rbtree_augmented.h:223 —— "Still case 1, but this time the child is node->rb_left" */
+tmp->__rb_parent_color = pc = node->__rb_parent_color;   /* *(u64*)T = pc          */
+parent = __rb_parent(pc);                                /* pc & ~3               */
+__rb_change_child(node, tmp, parent, root);              /* *(parent+8|+0x10) = T */
+rebalance = NULL;
+```
+
+⇒ **两笔 8 字节写**：
+
+1. `*T = pc` —— `T` 任意（只要可写）；`pc` 是我们盖章进去的值 ⇒ **写入值可任选**，
+   但必须是一个“可写地址”（因为第二笔要写 `pc+8` 或 `pc+0x10`）；
+2. `*(pc+8)` 或 `*(pc+0x10) = T` —— 落在 `pc` 附近，需要那一页可写。
+
+因此这个原语是**指针写**，不能写 0、不能写常数（§10.2、§15.11）。
+第二笔的落点（`+8` 还是 `+0x10`）取决于 `*(pc+8) == node`，实测两笔都可能出现（§59.2 B 组）。
+
+## 4. 地址学
+
+### 4.1 段表（kallsyms，相对 `_text`）
+
+| 区间 | 偏移 | 属性 |
+|---|---|---|
+| `.text` | `0x1000 – 0x2820000` | RO+X |
+| `data_ro_after_init` | `0x2820000 – 0x2830000` | RO（`mark_rodata_ro`） |
+| `rodata`（含 NOTES/PGD） | `0x2830000 – 0x3310000` | RO（`mark_constdata_ro`，到 `__init_begin`） |
+| **`.data`** | **`0x36d3000 – 0x3d26808`** | **RW** |
+| `.bss` | `0x3d26808 – 0x438c8d0` | RW |
+
+常用锚点：`pid_max 0x3704648`、`init_cred 0x37048d0`、`ashmem_misc.fops 0x3b97708`、
+`sysctl_bootid 0x3eeac44`、`empty_zero_page 0x3d27000`。
+
+### 4.2 镜像 ↔ 线性映射：delta = **0x80000**（本轮实测，取代旧的 delta = 0）
+
+```
+alias(image_off) = PAGE_OFFSET + 0x80000 + image_off        (PAGE_OFFSET = 0xffffff8000000000)
+```
+
+对照实验（同配方，只改地址）：
+
+| 目标 | 结果 |
+|---|---|
+| `ffffff8003704648`（delta=0 的 `pid_max`） | 存活，`pid_max` 仍 32768 ⇒ **没写中** |
+| `ffffff8003f6ac44`（delta=0x80000 的 `sysctl_bootid`） | **写中**：`boot_id` 前 8 字节变成我们写入的指针 |
+
+```
+before  boot_id = 541be17b-64cd-48a6-8226-20c8687fd877
+after   boot_id = 34acf603-80ff-ffff-8226-20c8687fd877     ← 0xffffff8003f6ac34 的小端字节
+```
+
+profile 已改：`kernel_phys_load = 0x80080000`、`kernel_phys_offset = 0x80000000`
+（旧值两者相同 ⇒ delta 0 ⇒ 所有 `.data` 目标低 512 KiB，这正是历史上
+“别名到不了 `.data`”“write to read-only memory”的真因）。
+
+### 4.3 KASLR slide 的坑
+
+`perf_kaslr_slide_probe()` 只接受 **2 MiB 对齐**候选（`kAlign = 0x200000`），而本机真实
+slide 是 64 KiB 粒度（`0x1946880000 & 0x1fffff = 0x80000`），所以**永远取不到精确值**；
+实机一次 image 模式写入的 oops 反解出 true `_text = 0xffffffd956880000`，而 probe 给了
+`0xffffffd955400000`（偏 `0x1480000`），于是写进了 `.text` → 只读 fault。
+修法见 §59.5（`kAlign=0x10000` + 区间一致性 + getpid 路径 allow-list），当前不阻塞主线。
+
+## 5. 观测面（本轮新增，很重要）
+
+| 通道 | 状态 | 说明 |
+|---|---|---|
+| `/proc/sys/kernel/random/boot_id` | ✅ 可读可改 | 16 字节；把 `sysctl_bootid` 写成我们挑的地址后，读它就能看到写入值 ⇒ **读回通道** |
+| `/proc/sys/kernel/pid_max` | ⚠️ 可写但**别碰** | 读回没错，但写 >32768 会引爆 HKIP（§6） |
+| `/sys/fs/pstore/console-ramoops-0` | ✅ 世界可读 | 崩溃现场（oops/寄存器/调用栈）唯一来源 |
+| `perf_event_paranoid = -1` | ✅ 开放 | 取 slide 的唯一非崩溃通道 |
+| `/proc/self/pagemap` | ❌ PFN 全 0 | 复验仍否定 |
+| `/proc/kallsyms`、`kptr_restrict`、`dmesg_restrict` | ❌ `Permission denied` | SELinux `shell` 域 |
+| `/proc/cmdline`、`/proc/iomem`、DT `chosen/*` | ❌ `Permission denied` | 含 `kaslr-seed`、`initrd-start` |
+| skb `recv()` 读回 payload 页 | ❌ 原理不可行 | 那一页早已释放（§21.12）；已有 `boot_id` 替代 |
+
+## 6. 新硬约束：HKIP critdata
+
+`platform_source/see/drivers/hhee/hkip/{critdata.c,hkip.h}`（本机开源树）：
+
+* 每个任务有两张 **定长 `PID_MAX_DEFAULT`(32768) 位图**：`hkip_uid_root_bits` / `hkip_gid_root_bits`，
+  页对齐、由安全世界 `ROWM` 保护；
+* `hkip_get_bit(bits, pos, 32768)`：`pos >= 32768` 一律返回 **false**；
+* `hkip_set_bit()` 在需要置位时走 `hkip_hvc4(HKIP_HVC_ROWM_SET_BIT, …)`，被拒就 **`BUG()`**
+  （`critdata.c:156`）；
+* `hkip_check_uid_root()`：若该任务的“基线位”是 0，而当前 creds 的
+  `uid/euid/suid == 0`、或 `cap_inheritable/cap_permitted` 非空、或 `fsuid == 0`
+  ⇒ `pr_alert("UID root escalation!")` + `SIGKILL`。
+
+实机（把 `pid_max` 写大之后）：
+
+```
+[381.703704s] [pid:33419,cpu5,netd,4]UID root escalation!
+[381.703826s] [pid:33419,cpu5,netd,6]kernel BUG at platform_source/see/drivers/hhee/hkip/critdata.c:156!
+[381.703948s] [pid:33419,cpu5,netd,3]pc : cap_vm_enough_memory+0xfc/0x104
+```
+
+⇒ 两条结论：
+1. `pid_max` 一旦被写 >32768，后续 `fork()` 拿到的 pid 超界 ⇒ 真 root 任务也被判“非 root”
+   ⇒ `SIGKILL` + `BUG()` ⇒ panic。**`pid_max` 只能当“我确实写进去了”的一次性自毁证据。**
+2. cred 路线必须过 HKIP：基线位在 `hkip_init_task()`（fork 时）按当时 creds 计算，
+   所以**在 fork 之后把 cred 换成 uid 0 ⇒ 必然被抓**。这解释了此前 cred 替换“生效但进程静默消失”。
+
+## 7. 本轮重新验证的“此前被否定在本机不可行”的选项
+
+| 选项 | 旧结论 | 本轮复验 | 裁定 |
+|---|---|---|---|
+| 写 `.data` / `clean_alias` 到 `.data` | 不可用（§15.11/§21.3/§22.6） | delta 修正后写中 `sysctl_bootid` 并读回 | **推翻**：唯一原因是 delta |
+| `pid_max` 作为观察点 | 否定（§40 无可达消费者） | 能写中，但立刻 HKIP panic | **成立但自杀**，不采用 |
+| 用户态读回通道 | 「本质不可用」（§21.12） | `boot_id` 直接读回写入值 | skb 那条仍死，**已有替代** |
+| 镜像地址写 `.data`（`GLK_TARGET_IMAGE`） | 曾判“目标只读” | 实为 slide 偏 0x1480000 打进 `.text` | **不是只读问题** |
+| delta = 0（profile 前提） | 曾当作已验证 | 直接证伪 | **已改 profile** |
+| `/proc/self/pagemap` 取 PFN | 否定 | 复测全 0 | 仍否定 |
+| `kallsyms`/`cmdline`/`iomem`/DT/`kptr`/`dmesg` | 否定 | 全部 `Permission denied` | 仍否定 |
+| `perf_event_paranoid` | 开放 | 仍 `-1` | 仍开放 |
+| sigreturn/fpsimd 盖章（Mate60 路线） | 本机不成立 | 不需要，pselect 已稳定 | 不再需要 |
+| 「写 0」 | 否定（§10.2） | 未复投 | 仍否定 |
+| `X8` 64 字节 oops 转储 | 不可靠 | 本轮 oops 正常打印 `X0:` | 只能调试用 |
+
+## 8. 卡点与下一步（按代价排序）
+
+1. **P0 写入落地稳定性**：同几何 4 次只有 1 次落地。先把 `GLK_LOCK_PAGE_OFF` /
+   `GLK_PARENT_PAGE_OFF` 固定成成功那次的取值，并用 `boot_id` 做“是否落地”的自检，
+   把命中率变成可控量；抖动归因仍是 §17.14 的盖章可靠性。
+2. **P1 把 `boot_id` 升级成 kread**：`kernel.hostname` 的 `ctl_table.data` 在 `.data`，
+   把它改成任意可写地址后 `cat /proc/sys/kernel/hostname` 会打印该地址起 ≤64 字节
+   ⇒ 通用读（顺带白拿 slide：读任一 `proc_handler` 就是 text 指针）。
+   代价：写入值只能是“可写地址”，且第二笔会改写目标 `+0x10`。
+3. **P2 HKIP 与 cred**：要 uid 0 且存活，必须让进程在 **fork 之前** 就是 root
+   （改父进程）或改 `hkip_uid_root_bits` 对应位（`ROWM` 页，只能走 HVC）。这条决定
+   cred 路线是否还有意义，必须先评估。
+4. **P3 修 `perf_kaslr_slide_probe()`**（§59.5），恢复 image 模式，作为 delta 之外的第二条路。
+5. **P4 页归属（L4）**：让泄漏块成为我们 send 的那一页（SLUB `min_partial`），
+   成功后才能真正控制 `pc` 指向的页内容。
+
+## 9. 复现
+
+```sh
+# profile（v2 wire），delta 已改为 0x80000
+python _work/py/gen_bin.py work/ghostlock-profile/profileN.bin -2 1
+adb push work/ghostlock-profile/profileN.bin /data/local/tmp/profile.bin && adb shell sync
+
+# native（NDK 静态；产物 build/native/ghostlock）
+python _work/py/build_ghostlock_native.py
+
+# 真机：别名模式写 sysctl_bootid，并用 boot_id 读回
+adb shell 'cd /data/local/tmp; env \
+  GLK_TARGET_OFF=3eeac44 GLK_PARENT_RAW=ffffff8003f6ac34 \
+  GLK_CLEAN=1 GLK_OWNER_ZERO=1 GLK_RELEASE_PIPE=1 GLK_FAKE_TOP=1 \
+  GLK_ONE_CALL=1 GLK_NO_FALLBACK=1 GLK_TASK_OWNER=1 GLK_ONE_SHOT=1 \
+  GLK_DRIVE=1 GLK_ARM_CHILD=1 \
+  timeout 120 ./glkUQ --load-prebuilt-profile ./profile.bin'
+adb shell 'cat /proc/sys/kernel/random/boot_id'     # 应变成写入值的小端字节
+
+# 一键单次实验（T/V 由参数给定，打印 pid_max / boot_id）
+adb shell 'cd /data/local/tmp; sh alias_one.sh <T> <V> tag'
+
+# 崩溃现场
+adb shell 'cat /sys/fs/pstore/console-ramoops-0'
+```
+
+运行前确认 `free -m` 可用内存足够（历史经验 ≥ ~1 GB），否则 native 会静默 `rc=0`。
+设备上可能还留着 `glkU4`…`glkUQ` 多个二进制，以 `glkUQ` 为准。
+
+## 10. 目录
 
 | 路径 | 内容 |
 |---|---|
-| `work/nop-an00-exploit/` | 自 CyberMeowfia 参考实现复制并移植到本机的 exploit 工程（含 `REPORT_nop-an00.md`） |
-| `work/ghostlock-profile/` | GhostLock-App 的机型 profile：`5.10.43.conf`(v2 HOCON)、`offsets.json`(v1)、`profileN.bin`(GLK1 wire v2)、生成器与说明 |
-| `_work/py/` | kallsyms 解析、反汇编、偏移校验、profile/`.bin` 生成、各阶段 patch 脚本 |
-| `_work/dev/` | 设备侧探针（`test_prereq`、`diag_ks*`、`ks_selftest`、`test_pi_sattr`）、二分/日志脚本、`logsink.so` 源码（`fflush` 后 `fsync` 的可存活日志垫片） |
-| `_work/patches/` | 对 `ghostlock-app` 的本地改动统一导出为 patch（该目录本身被忽略） |
-| `work/ghostlock-profile/README.md` | profile 字段来源、导入步骤、两个待确认项 |
+| `work/cve-2026-43499-revisit.md` | **主日志**（§1–§59），每轮结论、实验、oops 摘录 |
+| `work/ghostlock-profile/` | 机型 profile：`5.10.43.conf`（HOCON）、`profileN.bin`（GLK1 v2）、生成器说明 |
+| `work/nop-an00-exploit/` | 从 CyberMeowfia 参考实现移植的独立工程（`REPORT_nop-an00.md`） |
+| `work/cve-value-assessment-nop-an00-v2.md` | 价值评估（§6 的“43499 只能写指针”结论已被 §41/§59 改写，待更新） |
+| `work/timer-98260/` | 备用写原语（CVE-2026-98260）与 `payload_model.py` |
+| `_work/py/` | kallsyms 解析、反汇编、偏移校验、profile/bin 生成、各阶段 patch 与文档生成脚本 |
+| `_work/dev/` | 设备侧探针与实验脚本（`alias_one.sh`、`pidmax_read.sh`、`perfips.c`、`logsink.so` …） |
+| `_work/pstore_*.txt` | 关键崩溃现场的 pstore 全文（`r59` = 只读 fault，`hkip` = critdata BUG） |
+| `ghostlock-app/` | 上游 GhostLock-App 工作副本（独立 git，未纳入本仓库） |
 
-## 关键结论（实测，不可回退）
+## 11. 文档索引（按时间倒序）
 
-| 项 | 值 | 依据 |
-|---|---|---|
-| `KIMAGE_TEXT_BASE` | `0xffffffc010000000` | kallsyms `_text` |
-| 物理 delta | `0`（`PAGE_OFFSET｜image_off`） | 写 `&random_table[4].data` 命中 |
-| `waiter_shift`（app 约定） | **`-2`** | 毒化 `waiter->task` 必 panic 证伪 `+4` |
-| 路由字段表 | **`compact_waiter=1`** | 其 tree/pi_tree/task/lock 0x00/0x18/0x30/0x38 与本机逐字段吻合 |
-| `rt_mutex_waiter` | tree 0x00 / pi_tree 0x18 / task 0x30 / lock 0x38 / major_prio 0x40 / prio 0x48 / deadline 0x50 | Image 反汇编 |
-| `task_struct` | prio 0x124, pi_lock 0x8d4, pi_waiters 0x8e8, pi_top_task 0x8f8, pi_blocked_on 0x900, cred 0x800, comm 0x810, atomic_flags 0x608, usage 0x28, seccomp 0x8b0 | 反汇编 + `init_task` 校验 |
-| `cred` | size 168, uid 4, securebits 36, caps 40（`cap_effective` = **+0x38**）, security 120 | `init_cred` 数据 |
-| `mm_struct` slab 步长 | `960`（0x3c0，order 3） | `mm_size` 0x3a8 + `SLAB_HWCACHE_ALIGN` |
-| SELinux | 无 `selinux_enforcing` 变量（`get_selinux_enforcing()` = `mov w0,#1; ret`） | 反汇编 |
-| 泄漏锚点 | `slide_boot_id = &random_table[4].data`（可写 `.data`） | kallsyms 扫描 |
-
-## 当前状态（L0–L6 分阶段）
-
-- **L0 部署**：`adb push` + profile 下发；`stage` 由 profile/env 控制 ✅
-- **L1 定位**：perf `perf_find_task` 可用（`79/256 votes`）；text slide 由 rb_erase 写 `random_table[4].data` 取回 ✅
-- **L2 触发**：`CMP_REQUEUE_PI → EDEADLK` 稳定复现（`errno=35`）✅
-- **L3 布荷**：sigreturn/fpsimd 路线在本机**不成立**（`__arm64_sys_rt_sigreturn` 仅 3 个 `bl`、无 512B 栈拷贝）；
-  改用 pselect，`waiter_shift=-2` 已证盖章进 waiter ✅
-- **L2' 首写**：`pc = target-8`、值放子节点（`__rb_change_child` 的 else 分支写 `parent->rb_right` = `*target`）✅ 代数对齐
-- **L2b 读写台**：首写目标已改为 `ashmem_misc.fops`（`_text+0x3b97708` 的线性别名）✅ 落点正确
-- **L4/L5/L6**：`cap_effective(+0x38)` + `setuid(0)` + `cred->security→u:r:init:s0` + `root_child` handoff：待打通首写后接
-
-## 阻塞点
-
-`sched_setattr` 驱动的 PI 链在本机 panic（`sys.boot.reason=kernel_panic`，Huawei 抹掉了 oops 文本）。
-二分结论：不做 requeue → 存活；requeue 但不驱动 `sched_setattr` → 存活；两者都做（盖章或不盖章）→ panic。
-按本机 `kernel/locking/rtmutex.c` 推演，我们这套取值**本应安全**，说明仍有字段/地址假设不成立。
-设备无 root、无 console，`/proc/sys/*`、`dmesg`、`pstore` 均不可读，只能靠"存活/panic"做粗粒度二分。
-
-## 2026-11-13：改走 CVE-2026-98260 的写原语（`work/timer-98260/`）
-
-43499 的 PI 链在本机被厂商代码堵死，改用 98260：同样是 `rb_erase()`，但擦除点在
-`release_task()` 里（`cleanup_timerqueue → timerqueue_del`），不经 rt-mutex。本轮打通的：
-
-- **KASLR slide 已能在无 root 下解出** ✅ 本机 `perf_event_paranoid = -1`，内核只读
-  `PERF_COUNT_SW_CPU_CLOCK` + `PERF_SAMPLE_IP` 给出的 `regs->pc` 未做 PAC 签名；
-  `.text` 边界把 slide 收敛到 128 KiB 窗口，再由 512 个采样点全部落在已知符号内唯一定解
-  （`_work/dev/perfips.c` + `_work/py/get_slide.py`）。
-- **免 ftrace 拿到 `posix_timers_cache` 几何** ✅ `/proc/slabinfo` 本机世界可读：
-  `objsize 280 / 29 objs / 2 pages`（order-1），并用镜像反汇编交叉验证
-  `it.cpu.node = +0x78`、`cpu_timer.head = +0x98`、`bases[i].rb_leftmost = 0x7b0/0x7c8/0x7e0`。
-- **写原语代数离线穷举证明** ✅ 伪节点 `pc=0, rb_right=0, rb_left=T` ⇒ `*(u64*)T = 0`，
-  无 WARN、清理循环一次即止、猜错则无害（`work/timer-98260/payload_model.py`）。
-- **触发器在本机确定性命中** ✅ 用 `tgkill(tgid,etid)` 的 ESRCH 精确判定"已过 `de_thread()`
-  的 `exchange_tids()`"，`waitid(WNOWAIT)` 扣住僵尸再回收；40000 VMA 碎片区实测
-  `mprotect` 持写锁 44–130 ms，exec 必阻塞在可中断读锁。
-
-**仅剩卡点**：受害者 slab 始终没成为"空且被丢弃"的页（把目标设成 `0x1` 也不崩，说明擦除
-从未落到我们的 payload）。详见 `work/timer-98260/README.md` §2–§3。
-
-## 复现用法
-
-```sh
-# 生成 profile.bin（GLK1 wire v2）
-python _work/py/gen_bin.py work/ghostlock-profile/profileN.bin -2 1
-
-# 编译 app native（无需 make/JDK）
-python _work/py/build_ghostlock_native.py
-
-# 设备侧：可存活日志 + 二分开关
-adb push build/native/ghostlock /data/local/tmp/ghostlock
-adb push _work/dev/logsink.so /data/local/tmp/logsink.so        # 先按源码重编
-adb shell 'LD_PRELOAD=/data/local/tmp/logsink.so \
-  /data/local/tmp/ghostlock --load-prebuilt-profile /data/local/tmp/profileN.bin'
-# 二分：GLK_NO_REQUEUE=1 / GLK_NO_CONSUMER=1 / GLK_NO_STAMP=1 / GLK_POISON=1
-```
-
-运行前确认 `free -m` 可用 ≥ ~1G，否则 native 静默 `rc=0`、零输出。
+* `work/cve-2026-43499-revisit.md` §59 — 本文档对应的一轮：delta=0x80000、`boot_id` 读回、HKIP
+* §41 — 更正“整幅镜像只读”：`mark_rodata_ro`/`mark_constdata_ro` 不覆盖 `.data`
+* §37–§40 — SLUB `min_partial`、分片几何 order-3、两条“免泄漏拿可控页”旁路关闭
+* §29 — 本机上限的第一次系统性收口
+* §21–§22 — 确定性 8 字节写成立、slide 投票、cred 指针替换生效
+* §10–§17 — 写原语的代数推导与第一批真机实验
