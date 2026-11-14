@@ -17,3 +17,8 @@ xaorder
 
 # Pulled from the device for analysis (rebuilt from _work/dev/piwrite.c)
 ghostlock_poc_dev
+
+# Probe binaries built from the .c files next to them
+ashprobe
+openprobe
+uinput_probe
