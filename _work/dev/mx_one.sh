@@ -6,7 +6,7 @@ V=${2:-ffffff8000000031}
 TAG=${3:-m0}
 before=$(cat /proc/sys/kernel/random/boot_id)
 env GLK_TARGET_RAW=ffffff8003f6ac44 GLK_PARENT_RAW=$V $ENVS \
-    timeout 120 ./glkL7 --load-prebuilt-profile ./profile.bin > /data/local/tmp/mx_$TAG.log 2>&1
+    timeout 120 ./glkL8 --load-prebuilt-profile ./profile.bin > /data/local/tmp/mx_$TAG.log 2>&1
 rc=$?
 after=$(cat /proc/sys/kernel/random/boot_id)
 last=$(grep -o 'T+[0-9]*ms' /data/local/tmp/mx_$TAG.log | tail -1)
@@ -15,5 +15,5 @@ if [ "$before" = "$after" ]; then
 else
     VERDICT="LANDED before=$before after=$after"
 fi
-echo "CELL $TAG rc=$rc $VERDICT last=$last v=$V envs=[$ENVS]" >> /data/local/tmp/matrix.log
+echo "CELL $TAG rc=$rc $VERDICT last=$last v=$V" >> /data/local/tmp/matrix.log
 echo "CELL $TAG rc=$rc $VERDICT last=$last"
