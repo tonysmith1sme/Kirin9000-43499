@@ -1598,6 +1598,7 @@ struct round_cfg {
     int msf_slabs;     /* total kmalloc-256 objects to spray (32 = one slab) */
     int msf_stages;    /* spray stages spread over the RCU window */
     int msf_chunks;    /* spaced 58-object chunks to empty isolated slabs */
+    int phase3_prefill; /* 1 = phase 3 also frees the previous prefill slab */
     int drain_wait_ms; /* sleep between phase 2 and phase 3 so the
                         * cpu_partial drain precedes the victim's last free */
     int groom;         /* steal+relabel pageblocks before the prefill */
@@ -1921,7 +1922,7 @@ static int run_round(const struct round_cfg *cfg, int idx)
              * free that brings it to inuse==0. */
             usleep((useconds_t)cfg->drain_wait_ms * 1000);
         }
-        for (int i = pn - 29; i < pn; i++)              /* phase 3 */
+        for (int i = pn - 29; cfg->phase3_prefill && i < pn; i++) /* phase 3 */
             timer_delete(g_prefill[i]);
         for (int i = 1; i < 29 && i < g_push_n; i++)
             timer_delete(g_push[i]);
@@ -2119,6 +2120,7 @@ int main(int argc, char **argv)
     cfg.msf_stages = 16;
     cfg.msf_chunks = 14;
     cfg.drain_wait_ms = 0;
+    cfg.phase3_prefill = 1;
     cfg.groom = 1;
     cfg.retake = 0;
     cfg.drain = 0;
@@ -2193,6 +2195,8 @@ int main(int argc, char **argv)
             cfg.msf_chunks = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--drain-wait") && i + 1 < argc)
             cfg.drain_wait_ms = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--phase3-prefill") && i + 1 < argc)
+            cfg.phase3_prefill = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--pre-pressure") && i + 1 < argc)
             cfg.pre_pressure = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--drain") && i + 1 < argc)
