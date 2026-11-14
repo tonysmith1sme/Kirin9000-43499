@@ -164,6 +164,42 @@ leaf 写（`value = 0`）的 `pc` 必须是 **RB_RED**：`rbtree_augmented.h:221
 `__rb_erase_color(target-8, …)`，而它不是 rb_node ⇒ panic（W1 在本机不可用的真因）。
 改成 `(target - 8) | 1` 后 `rebalance = NULL`，只剩 `*(target) = 0`，即干净的任意地址 8 字节零写。
 
+### 6.3 外部交叉验证与 HKIP 位图的真实防护（§71）
+
+同内核（5.10.43）的第三方移植 `Eknight-Eutopia/GhostLock-Huawei-HWWLZ`（nova6）也独立
+走到了同一步，并在 `hkip_gate.h` 里写了和我们一样的结论：
+
+```c
+/* File-backed handshake so uid-0 execve can run with task->pid
+ * temporarily zeroed.  Daemon forks must request their own window (new pid). */
+```
+
+它同时指出我们没考虑的一点：**以后每 fork 一个新任务，pid 会变，必须重新置 0**
+（这正是他们 su daemon 会 panic 的原因）。
+
+我们自己的新实测（本机）：`hkip_uid_root_bits` = image off **0x04370000**、
+`hkip_gid_root_bits` = **0x04371000**（kallsyms，二者相差 0x1000，与 `critdata.c`
+的 `DEFINE_HKIP_BITS` 吻合）。但**直接写这两页必崩**：
+
+```
+Internal error: Oops: 9600004e   ESR: EC=0x25 DABT，WnR=1（写），DFSC=0x0E（permission fault）
+```
+
+⇒ 位图确实被 stage-2 保护成只读（ROWM），"allowlist via `hkip_uid_root_bits[pid]`"
+在本机不成立；置位只能靠内核自己走 `hkip_set_bit()` 的 HVC。反过来这也正面验证了
+写原语与地址学（fault 的正是我们算出的位图地址）。
+
+京东獬豸那篇 CVE-2025-21479 给的 data-only 打法（改 `policydb->allow_unknown` /
+class-map 关 SELinux、改 PTE、改 page cache 注入 init）**在华为 HKIP 上不通**——
+nova6 移植实测"allow_unknown / class-map writes hit HKIP-RO policy pages
+(pstore: write to read-only memory)"。
+
+**剩下的真正障碍是 gid 位**：uid 位可以由 `unshare(CLONE_NEWUSER)`（`cap_permitted`
+全域 ⇒ `commit_creds` 里 HVC 置位）合法点亮；gid 位要求 `gid/sgid/egid` 全为全局 0，
+而 userns 拿不到，且任何 `commit_creds`/`fork` 都会先过 `prepare_creds()` 的
+`hkip_check_xid_root()`。可行缺口只有一个：**让 cred 的 uid=0 而 gid/sgid/egid 都非 0**
+（值写的副作用already 会把 `init_cred+8` 的 `gid|suid` 打成非零，还差 `sgid`/`egid` 两格）。
+
 ## 7. 本轮重新验证的“此前被否定在本机不可行”的选项
 
 | 选项 | 旧结论 | 本轮复验 | 裁定 |
@@ -182,21 +218,25 @@ leaf 写（`value = 0`）的 `pc` 必须是 **RB_RED**：`rbtree_augmented.h:221
 
 ## 8. 卡点与下一步（按代价排序）
 
-1. **P0 写入落地（当前唯一硬卡点）**：`GLK_ORDERED=1` 时链确实跑到伪 waiter，但死在
-   `rt_mutex_adjust_prio_chain+0x1f8` 的 `ldar w8,[x25]`（`x25 = waiter->lock`，值是**已释放栈帧残留的
-   用户态指针**）⇒ **盖章漏掉了 waiter 的 `0x38`**；不带 ORDERED 则链根本不走到 `rt_mutex_dequeue()`。
-   §61 给了反汇编与三组 `fd_set` 的窗口错位分析。下一步：`GLK_VERIFY_PAGE` 探出实际覆盖面，
-   再做“第二组补盖章”（`GLK_TWO_PASS` 的第二遍不应固定 `shift=8`）。**注意：`MemFree < ~250 MB`
-   会让进程在 post-spray settle 里被 OOM 杀掉，看起来像“没落地”，实验前先冷启。**
-2. **P1 把 `boot_id` 升级成 kread**：`kernel.hostname` 的 `ctl_table.data` 在 `.data`，
-   把它改成任意可写地址后 `cat /proc/sys/kernel/hostname` 会打印该地址起 ≤64 字节
-   ⇒ 通用读（顺带白拿 slide：读任一 `proc_handler` 就是 text 指针）。
-   代价：写入值只能是“可写地址”，且第二笔会改写目标 `+0x10`。
-3. **P2 L5 链验证**：落地恢复后按 §60.8 的顺序验（victim 报 uid 0 → 存活 → fork 出的 worker
-   报 uid 0 → handoff）。
-4. **P3 修 `perf_kaslr_slide_probe()`**（§59.5），恢复 image 模式，作为 delta 之外的第二条路。
-5. **P4 页归属（L4）**：让泄漏块成为我们 send 的那一页（SLUB `min_partial`），
-   成功后才能真正控制 `pc` 指向的页内容。
+> 路线已在 §71 重定：`work/timer-98260/`（CVE-2026-98260）暂停，主攻 43499 + HKIP，
+> 按两篇外部资料（nova6 的 GhostLock 移植、京东獬豸 CVE-2025-21479）给出的 HKIP 事实推进。
+
+1. **P0 gid 位（当前唯一硬约束）**：uid 位可以由 `unshare(CLONE_NEWUSER)` 合法点亮
+   （`cap_permitted` 全域 ⇒ `commit_creds` 里 HVC 置位，实测不崩不杀），gid 位不行。
+   唯一缺口是“**uid=0 但 gid/sgid/egid 全非 0**”的 cred：值写的副作用already 会改
+   `init_cred+8`（`gid|suid`），还差打到 `+0x10`（`sgid|euid`）与 `+0x18`（`egid|fsuid`）。
+   **下一轮先验这条假设**，它是 L5 的最后一道门。
+2. **P1 写入落地**：`.data` 目标见过落地（`boot_id` 的 ctl_table 条目、文件 `mode` 探针），
+   但 task 相对目标从未落地；`GLK_ORDERED` 会把链推到 `rb_erase` 然后崩。
+   `value` 臂不崩也不落地、`leaf` 臂 4/4 崩 ⇒ 需要一条能“看”落地的判据（§65 记录了几次尝试）。
+3. **P2 slide 通道换成 tracefs**：`tracing_on`(0666)、
+   `events/sched/sched_blocked_reason/enable`(0666)、`per_cpu/*/trace_pipe_raw`(世界可读)
+   在本机都可用（§71.6），比 perf 投票硬（后者有时给出 2 个候选）。
+4. **P3 每个新任务都要重新置 pid0**：参考实现的做法（文件握手让父进程按请求重置）；
+   我们的 L5 只要求单个长驻进程，暂时不需要。
+5. **P4 页归属（L4）**：43499 与 98260 共用这个前置。98260 那边已把
+   “phase 3 丢弃 → 页回 order-1 UNMOVABLE 链表 → `new_slab()` 抓取”推到最后只剩
+   pageblock 标签不可观测（§70）。
 
 ## 9. 复现
 
