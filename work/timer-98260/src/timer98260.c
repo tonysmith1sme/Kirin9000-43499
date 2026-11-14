@@ -2176,6 +2176,11 @@ int main(int argc, char **argv)
             cfg.groom = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--msf-stages") && i + 1 < argc)
             cfg.msf_stages = atoi(argv[++i]);
+        /* --msf-chunks 0 disables phase 2, so the only slab that can still be
+         * discarded is the victim's: the posix slab count then answers "did
+         * phase 3 empty and discard the victim slab" directly. */
+        else if (!strcmp(argv[i], "--msf-chunks") && i + 1 < argc)
+            cfg.msf_chunks = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--pre-pressure") && i + 1 < argc)
             cfg.pre_pressure = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--drain") && i + 1 < argc)
