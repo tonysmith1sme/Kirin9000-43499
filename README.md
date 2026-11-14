@@ -31,7 +31,7 @@ NDK / 外部 clone 都在 `.gitignore` 里。
 | L2d | 通用 kread（借 sysctl `data` 指针） | ⬜ 已通设计，未实施 | §59.7 P1 |
 | L3 | `task->cred = <我方页>` 生效 | ✅ 生效 | 崩溃点出现在 `__arm64_sys_getuid` / `selinux_file_permission` |
 | L4 | 页归属（让泄漏块变成我们 send 的那一页） | ❌ 卡住 | §37–§39（SLUB `min_partial`） |
-| L5 | uid 0 且进程存活 | ❌ HKIP 阻断 | §59.4（critdata `BUG()`） |
+| L5 | uid 0 且进程存活 | ⚠️ **绕过机制已定**（`task->pid = 0`），实现就绪，受落地率阻塞 | §60.3–§60.6；本轮 17 次写未落地（§60.7） |
 | L6 | KernelSU 模块加载 / handoff | ❌ 未开始 | — |
 
 ## 3. 漏洞本体的写原语（代数已定死）
@@ -141,6 +141,29 @@ slide 是 64 KiB 粒度（`0x1946880000 & 0x1fffff = 0x80000`），所以**永�
 2. cred 路线必须过 HKIP：基线位在 `hkip_init_task()`（fork 时）按当时 creds 计算，
    所以**在 fork 之后把 cred 换成 uid 0 ⇒ 必然被抓**。这解释了此前 cred 替换“生效但进程静默消失”。
 
+### 6.1 绕过：`task->pid = 0`（§60）
+
+`hkip_get_task_bit(bits, task, def)` 在 `task_pid_nr(task) == 0` 时直接返回 `def`
+（`hkip_check_uid_root`/`hkip_check_gid_root` 都传 `true`），而 `hkip_set_task_bit` 在
+`pid == 0` 时连 HVC 都不发。所以：
+
+* 用值写把 `*(task+0x640) = PAGE_OFFSET`（`0xffffff8000000000`）⇒ `pid = 0`、`tgid = 0xffffff80`，
+  HKIP 的 uid 与 gid 两条检查同时失效，**不需要碰 ROWM 位图、不会 `BUG()`、也不会误清真 root 进程的位**；
+* 第二笔 `*(PAGE_OFFSET+8)` 落在 `_text` 之前的镜像头填充区，不在活数据上；
+* `thread_pid` 不变 ⇒ `getpid()`/信号/`wait`/`/proc` 查找照旧；
+* 之后从这个任务 fork 出来的子任务在 `hkip_init_task()` 里按 `init_cred` 计算，**uid+gid 两位都会被
+  HVC 合法置真** ⇒ 子进程是可 fork/exec 的真 root。
+
+实现落在 `cve_2026_43499_backend.cpp` 的 `w2()`，由 `GLK_L5` 打开：先 pid0，再
+`cred = &init_cred`（别名 `0xffffff80037848d0`），判定只看 victim 回报的 `getuid()`。
+
+### 6.2 零写臂的修复
+
+leaf 写（`value = 0`）的 `pc` 必须是 **RB_RED**：`rbtree_augmented.h:221` 的
+`rebalance = __rb_is_black(pc) ? parent : NULL`，`pc = target-8` 是偶数 ⇒ 会走
+`__rb_erase_color(target-8, …)`，而它不是 rb_node ⇒ panic（W1 在本机不可用的真因）。
+改成 `(target - 8) | 1` 后 `rebalance = NULL`，只剩 `*(target) = 0`，即干净的任意地址 8 字节零写。
+
 ## 7. 本轮重新验证的“此前被否定在本机不可行”的选项
 
 | 选项 | 旧结论 | 本轮复验 | 裁定 |
@@ -159,16 +182,16 @@ slide 是 64 KiB 粒度（`0x1946880000 & 0x1fffff = 0x80000`），所以**永�
 
 ## 8. 卡点与下一步（按代价排序）
 
-1. **P0 写入落地稳定性**：同几何 4 次只有 1 次落地。先把 `GLK_LOCK_PAGE_OFF` /
-   `GLK_PARENT_PAGE_OFF` 固定成成功那次的取值，并用 `boot_id` 做“是否落地”的自检，
-   把命中率变成可控量；抖动归因仍是 §17.14 的盖章可靠性。
+1. **P0 写入落地（当前唯一硬卡点）**：`GLK_ORDERED=1` 时链确实跑到伪 waiter
+   （pstore 抓到 `rt_mutex_adjust_prio_chain+0x1f8`），但尾巴在伪 task 上野读 panic；
+   不带 ORDERED 则 `consumer_success=0`（3 ms 超时），写不落地。下一步是 ORDERED 形状矩阵
+   （`+OWNER_INIT` / `+TASK_INIT` / `+NO_LOCK` / 去 `FAKE_TOP`），判据 = `boot_id` 是否变 + 是否 panic。
 2. **P1 把 `boot_id` 升级成 kread**：`kernel.hostname` 的 `ctl_table.data` 在 `.data`，
    把它改成任意可写地址后 `cat /proc/sys/kernel/hostname` 会打印该地址起 ≤64 字节
    ⇒ 通用读（顺带白拿 slide：读任一 `proc_handler` 就是 text 指针）。
    代价：写入值只能是“可写地址”，且第二笔会改写目标 `+0x10`。
-3. **P2 HKIP 与 cred**：要 uid 0 且存活，必须让进程在 **fork 之前** 就是 root
-   （改父进程）或改 `hkip_uid_root_bits` 对应位（`ROWM` 页，只能走 HVC）。这条决定
-   cred 路线是否还有意义，必须先评估。
+3. **P2 L5 链验证**：落地恢复后按 §60.8 的顺序验（victim 报 uid 0 → 存活 → fork 出的 worker
+   报 uid 0 → handoff）。
 4. **P3 修 `perf_kaslr_slide_probe()`**（§59.5），恢复 image 模式，作为 delta 之外的第二条路。
 5. **P4 页归属（L4）**：让泄漏块成为我们 send 的那一页（SLUB `min_partial`），
    成功后才能真正控制 `pc` 指向的页内容。
