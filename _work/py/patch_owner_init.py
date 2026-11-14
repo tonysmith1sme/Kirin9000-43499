@@ -1,19 +1,26 @@
-p = r'E:\Kirin9000-43499\ghostlock-app\src\core\support\util.cpp'
-s = open(p, encoding='utf-8').read()
+p = r"ghostlock-app\src\core\support\util.cpp"
+s = open(p, encoding='utf-8', newline='').read()
+nl = "\r\n" if "\r\n" in s else "\n"
 
-old = """            /* owner = 0: rt_mutex_owner() returns NULL, so the PI chain
-             * stops right away and never dereferences a fake task. */
-            put64(p, kernel::LOCK_OFF + 0x18, 0);"""
+old_line = "std::getenv(\"GLK_OWNER_ZERO\") != nullptr ? 0ULL : waiter_task);"
+assert old_line in s, "owner write not found"
 
-new = """            /* owner = INIT_TASK.  rt_mutex_adjust_prio_chain() takes
-             * get_task_struct(rt_mutex_owner(lock)) *before* it dequeues the
-             * waiter, so owner must be a real task_struct: NULL dereferences,
-             * and a page-resident fake task has to satisfy the scheduler.
-             * With INIT_TASK the chain walks real memory, reaches
-             * rt_mutex_dequeue() (our 8-byte write) and then stops at
-             * init_task->pi_blocked_on == NULL. */
-            put64(p, kernel::LOCK_OFF + 0x18, waiter_task);"""
-assert old in s
-s = s.replace(old, new, 1)
-open(p, 'w', encoding='utf-8', newline='\n').write(s)
-print('lock->owner = INIT_TASK')
+new = nl.join([
+    "std::getenv(\"GLK_OWNER_ZERO\") != nullptr",
+    "                                  ? 0ULL",
+    "                              : std::getenv(\"GLK_OWNER_INIT\") != nullptr",
+    "                                  ? static_cast<uint64_t>(0xffffff80036f4980ULL)",
+    "                                  : waiter_task);",
+])
+s = s.replace(old_line, new, 1)
+
+# document why
+s = s.replace("/* GLK_OWNER_ZERO drives the !rt_mutex_owner() branch: the chain",
+              "/* GLK_OWNER_INIT points lock->owner at init_task: [9] then takes the\n"
+              " * non-zero-owner path instead of waking rt_mutex_top_waiter(lock)->task,\n"
+              " * so [10]-[12] run on init_task's (empty) pi_waiters and\n"
+              " * task_blocked_on_lock(init_task) == NULL terminates the chain.\n"
+              " * GLK_OWNER_ZERO drives the !rt_mutex_owner() branch: the chain", 1)
+
+open(p, 'w', encoding='utf-8', newline='').write(s)
+print("GLK_OWNER_INIT added")
