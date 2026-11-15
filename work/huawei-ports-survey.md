@@ -159,12 +159,18 @@ obtain the type of destruction from the HKIP EL2 space”*），事件类型里�
 
 ## 4. 下一步（可执行，按顺序）
 
-1. **改 fake lock 分配**：每笔写取新零槽（`empty_zero_page` 从 kallsyms 取，`symlook.py` 已有），
-   128 槽 + `/data/local/tmp/gl.slot` 账本（按 boot_id 归零），耗尽即干净失败 —— 先验证
-   §2.1 的假设，与 `GLK_CRED_RB` 读回判读配合。
-2. **加 TIF 缓解序列**（触 FPU / `sched_yield` / 触 FPU / 立刻投递），再跑 15 次 `rate88.ps1` 取新成功率。
-3. **准备 A 路线**（§2.4）：`cred` 字段 leaf-zero + `setresuid(0,0,0)`，与 `init_cred` 路线并行，
-   先只验证“store 落地”，不急着要 uid。
-4. **翻 HVC 透传接口**（§3）：`platform_source/see/drivers`、`security/kernel_stp`、
+> **状态（第 90 轮更新）**：第 1、2 项已实现并通过本地验证（详见 master log §90），
+> 第 3、4、5 项的代码也已落地，但都依赖新加的 `GLK_LEAF_ZERO` 叶形零写臂，
+> 真机未验证前保持 opt-in。
+
+1. ✅ **改 fake lock 分配**：`GLK_LOCK_ZEROSLOT` / `GLK_R_ZEROSLOT`，
+   `empty_zero_page` 128 个 0x20 窗口 + `/data/local/tmp/gl.slot` 账本（btime 归零），
+   耗尽即 `fail(36, ENOSPC)`，L5 默认开启（`GLK_NO_ZEROSLOT` 可回退）。
+2. ✅ **TIF 缓解**：`GLK_TIF_FIX`（触 FPU → `sched_yield` → 触 FPU → 立刻进载体），
+   L5 默认开启（`GLK_NO_TIF_FIX` 可回退）。
+3. ✅（待真机）**A 路线**：`GLK_LEAF_ZERO` 叶形臂 + `GLK_A_ROUTE`（kread cred →
+   四次零写 → victim `S` 命令 `setresuid(0,0,0)` → 回读判读）。
+4. ⬜ **翻 HVC 透传接口**（§3）：`platform_source/see/drivers`、`security/kernel_stp`、
    `security/sop`，目标拿到 `0xC6001050` 的可达路径。
-5. SELinux 放行点接入（§2.5），放到 L5 之后，用于把“uid 0 但什么都不能做”变成可用 root。
+5. ✅（待真机）**SELinux 放行点**：`GLK_SELINUX_RELAX`（叶形零写 `selinux_state+off`，
+   再用写 errno 判读窗口），确认后搬到 `VICTIM IS uid 0` 之后。
