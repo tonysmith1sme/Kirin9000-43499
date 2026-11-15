@@ -10,7 +10,7 @@ env GLK_L5=1 GLK_TASK_WALK=1 GLK_SIGKICK=1 GLK_SHIFT=4 \
     GLK_CLEAN=1 GLK_OWNER_ZERO=1 GLK_RELEASE_PIPE=1 GLK_FAKE_TOP=1 \
     GLK_ONE_CALL=1 GLK_NO_FALLBACK=1 GLK_TASK_OWNER=1 GLK_ONE_SHOT=1 \
     GLK_ARM_CHILD=1 \
-    timeout 900 ./glkKQ --load-prebuilt-profile ./profile.bin > "$LOG" 2>&1
+    timeout 900 ./glkKR --load-prebuilt-profile ./profile.bin > "$LOG" 2>&1
 rc=$?
 echo "rc=$rc"
 grep -E 'child_pid|L5 walk|L5:|child uid|VICTIM IS|did not report' "$LOG" | tail -22
