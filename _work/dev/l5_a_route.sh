@@ -7,11 +7,14 @@
 #   "L5 a: leaf-zero writes reported 4/4" <- all four writes claimed a landing
 #   "victim S: setresuid rc=0 errno=0"    <- the commit ran inside the victim
 #   "L5 a: after setresuid uid=0 ... LEGAL ROOT"  <- the goal
-BIN=/data/local/tmp/glkM7
+BIN=/data/local/tmp/glkML
 LOG=/data/local/tmp/l5_a90.log
 export GLK_L5=1
 export GLK_A_ROUTE=1
 export GLK_SIGKICK=1
+export GLK_SIGGUARD=1
+export GLK_NO_PUNCH=1
+export GLK_USE_LEAF=1
 export GLK_SHIFT=4
 export GLK_CLEAN=1
 export GLK_OWNER_ZERO=1
