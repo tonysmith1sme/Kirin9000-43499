@@ -1,4 +1,4 @@
-#!/system/bin/sh
+﻿#!/system/bin/sh
 # Round 90 main run: fresh zero window per walk (GLK_LOCK_ZEROSLOT) + TIF fix
 # before the carrier.  Both are default-on inside the L5 block; they are set
 # explicitly here so the log shows the recipe.
@@ -25,7 +25,7 @@ export GLK_LOCK_ZEROSLOT=1
 export GLK_TIF_FIX=1
 export GLK_SLOT_FILE=/data/local/tmp/gl.slot
 cd /data/local/tmp
-$BIN > $LOG 2>&1
+timeout 600 $BIN --load-prebuilt-profile ./profile.bin > $LOG 2>&1
 sync
 echo "=== round90 verdicts ==="
 grep -a "zero window" $LOG

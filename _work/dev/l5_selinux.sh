@@ -1,4 +1,4 @@
-#!/system/bin/sh
+﻿#!/system/bin/sh
 # Round 90 SELinux channel test: leaf-zero the selinux_state bool, then judge the
 # window from the errno of a write the policy refuses (never from the enforcing
 # query, which reads a constant 1 on this build).
@@ -23,7 +23,7 @@ export GLK_LOCK_ZEROSLOT=1
 export GLK_TIF_FIX=1
 export GLK_SLOT_FILE=/data/local/tmp/gl.slot
 cd /data/local/tmp
-$BIN > $LOG 2>&1
+timeout 600 $BIN --load-prebuilt-profile ./profile.bin > $LOG 2>&1
 sync
 echo "=== selinux channel ==="
 grep -a "L5 selinux:" $LOG
